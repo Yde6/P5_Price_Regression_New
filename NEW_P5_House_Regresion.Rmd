@@ -11,555 +11,266 @@ library(car)
 library(corrplot)
 library(ggpubr)
 library(caret)
+library(broom)
+library(ggfortify)
 ```
 
-
-KUN AALBORG. Log pris og VIF. Prevent aliased coefficients
+Aalborg Model, adjusted for inflation
 ```{r}
-#Klargør data og behold både Pris_Salg og Log_Pris_Salg
 homedata_aalborg <- homedata %>%
-  filter(KommuneNavn == "Aalborg")
+  filter(KommuneNavn == "Aalborg")#%>%
+  #filter(EjdType != "Andelsbolig")
 
-homedata3 <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
+CPI_df <- data.frame(
+  Salgsaar = c(2011,2012, 2013, 2014,2015,2016,2017,2018,2019,2020,2021,2022),
+  CPI_reference = c(79.2,81.1375,81.21916667,81.3025, 81.36666667, 81.4175, 81.47583333, 81.53583333, 81.58, 81.605, 81.63583333, 81.6783333)
+)
+
+homedata_aalborg2 <- homedata_aalborg %>%
+  left_join(CPI_df, by="Salgsaar")
+
+CPI_target <- CPI_df$CPI_reference[CPI_df$Salgsaar==2022]
+
+homedata_inflation <- homedata_aalborg2 %>%
+  mutate(Realpris_Salg=Pris_Salg*CPI_target/CPI_reference)
+
+
+homedata_inflation1 <- homedata_inflation %>%
+  mutate(Log_Realpris_Salg = log10(Realpris_Salg)) %>%
+  select(EjdType, Realpris_Salg, Log_Realpris_Salg, Areal_Bolig, 
          Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
          Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Dist_raadhus, Afstemningsomraade, corona)
+         Alder, Salgsaar, Dist_skole,  Dist_raadhus, Afstemningsomraade, corona)
 
 # Korrekt konvertering af faktorer direkte på homedata1
-homedata3$EjdType <- as.factor(homedata3$EjdType)
-homedata3$Afstemningsomraade <- as.factor(homedata3$Afstemningsomraade)
-homedata3$Ejd_Energimaerke <- as.factor(homedata3$Ejd_Energimaerke)
+homedata_inflation1$EjdType <- as.factor(homedata_inflation1$EjdType)
+homedata_inflation1$Ejd_Energimaerke <- as.factor(homedata_inflation1$Ejd_Energimaerke)
+homedata_inflation1$Afstemningsomraade <- as.factor(homedata_inflation1$Afstemningsomraade)
 
-homedata3_clean <- na.omit(homedata3)
+homedata_inflation_clean1 <- na.omit(homedata_inflation1)
 
-# Uden logaritme (Husk at ekskludere Log_Pris_Salg fra prediktorerne)
-model_pris3 <- lm(Pris_Salg ~ . - Log_Pris_Salg, data = homedata3_clean)
-
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log3 <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata3_clean)
-
-
-# Plot 1: Uden log
-plot(fitted(model_pris3), resid(model_pris3), 
-     xlab = "Fitted Values (Price)", 
-     ylab = "Residuals", 
-     main = "Normal Price")
-abline(h = 0, col = "red", lty = 2)
-
-# Plot 2: Med log 
-plot(fitted(model_log3), resid(model_log3), 
-     xlab = "Fitted Values (Log_price)", 
-     ylab = "Residuals", 
-     main = "Log Price")
-abline(h = 0, col = "red", lty = 2)
-
-vif(model_log3)
-
-summary(model_log3)
+model_inflation1 <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean1)
+summary(model_inflation1)
 ```
 
+Multocollinearity
+```{r}
+vif(model_inflation1)
+```
 
-
-Undersøger forholdet mellem Dist_raadhus og Afstmeningsomraader. Meget høj korrelation mellem Afstemningomraade om Dist_raadhus
+Undersøger forholdet mellem Dist_raadhus og Afstmeningsomraader. (Meget høj korrelation)
 ```{r}
 model_geo <- lm(
   Dist_raadhus ~ Afstemningsomraade,
-  data = homedata3
+  data = homedata_inflation_clean1
 )
 
 summary(model_geo)
 ```
 
-
-Model UDEN afstmeningsomraade (UA).
+ny model uden Dist_raadhus
 ```{r}
-#Klargør data og behold både Pris_Salg og Log_Pris_Salg
-homedata_aalborg <- homedata %>%
-  filter(KommuneNavn == "Aalborg")
-
-homedata_UA <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
-         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
-         Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Dist_raadhus, corona)
-
-# Korrekt konvertering af faktorer direkte på homedata1
-homedata_UA$EjdType <- as.factor(homedata_UA$EjdType)
-homedata_UA$Ejd_Energimaerke <- as.factor(homedata_UA$Ejd_Energimaerke)
-
-homedata_UA_clean <- na.omit(homedata_UA)
-
-# Uden logaritme (Husk at ekskludere Log_Pris_Salg fra prediktorerne)
-model_pris_UA <- lm(Pris_Salg ~ . - Log_Pris_Salg, data = homedata_UA_clean)
-
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log_UA <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_UA_clean)
-
-# Plot 1: Uden log
-plot(fitted(model_pris_UA), resid(model_pris_UA), 
-     xlab = "Fitted Values (Price)", 
-     ylab = "Residuals", 
-     main = "Normal Price")
-abline(h = 0, col = "red", lty = 2)
-
-# Plot 2: Med log 
-plot(fitted(model_log_UA), resid(model_log_UA), 
-     xlab = "Fitted Values (Log_price)", 
-     ylab = "Residuals", 
-     main = "Log Price")
-abline(h = 0, col = "red", lty = 2)
-
-vif(model_log_UA)
+model_inflation_NoRaadhus <- lm(Log_Realpris_Salg ~ .-Realpris_Salg- Dist_raadhus, data = homedata_inflation_clean1)
 ```
 
-Model uden Dist_raadhus (UDR)
+Partial F-test
 ```{r}
-#Klargør data og behold både Pris_Salg og Log_Pris_Salg
-homedata_aalborg <- homedata %>%
-  filter(KommuneNavn == "Aalborg")
-
-homedata_UDR <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
-         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
-         Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Afstemningsomraade, corona)
-
-# Korrekt konvertering af faktorer direkte på homedata1
-homedata_UDR$EjdType <- as.factor(homedata_UDR$EjdType)
-homedata_UDR$Ejd_Energimaerke <- as.factor(homedata_UDR$Ejd_Energimaerke)
-homedata_UDR$Afstemningsomraade <- as.factor(homedata_UDR$Afstemningsomraade)
-
-homedata_UDR_clean <- na.omit(homedata_UA)
-
-# Uden logaritme (Husk at ekskludere Log_Pris_Salg fra prediktorerne)
-model_pris_UDR <- lm(Pris_Salg ~ . - Log_Pris_Salg, data = homedata_UDR_clean)
-
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log_UDR <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_UDR_clean)
-
-# Plot 1: Uden log
-plot(fitted(model_pris_UDR), resid(model_pris_UDR), 
-     xlab = "Fitted Values (Price)", 
-     ylab = "Residuals", 
-     main = "Normal Price")
-abline(h = 0, col = "red", lty = 2)
-
-# Plot 2: Med log 
-plot(fitted(model_log_UDR), resid(model_log_UDR), 
-     xlab = "Fitted Values (Log_price)", 
-     ylab = "Residuals", 
-     main = "Log Price")
-abline(h = 0, col = "red", lty = 2)
-
-vif(model_log_UDR)
+drop1(model_inflation_NoRaadhus, test="F")
 ```
-
-Undersøger om UA og UDR er ens
+ Ny model uden Altan, AnatlPlan, AntalRum, Corona
 ```{r}
-# Sammenlign R-squared
-summary(model_log_UA)$r.squared
-summary(model_log_UDR)$r.squared
-
-# Sammenlign residualernes sum af kvadrater
-deviance(model_log_UA)
-deviance(model_log_UDR)
-
-# Sammenlign de forudsagte værdier
-all.equal(
-  fitted(model_log_UA),
-  fitted(model_log_UDR)
-)
-
-# Sammenlign residualerne
-all.equal(
-  residuals(model_log_UA),
-  residuals(model_log_UDR)
-)
-```
-
-#################################################################################
-#################################################################################
-#################################################################################
-Uden toiletter uden Dist_raadhus
-```{r}
-#Klargør data og behold både Pris_Salg og Log_Pris_Salg
-homedata_aalborg <- homedata %>%
-  filter(KommuneNavn == "Aalborg")
-
-homedata_opti <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
-         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
-         Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Afstemningsomraade, corona)
-
-# Korrekt konvertering af faktorer direkte på homedata1
-homedata_opti$EjdType <- as.factor(homedata_opti$EjdType)
-homedata_opti$Ejd_Energimaerke <- as.factor(homedata_opti$Ejd_Energimaerke)
-homedata_opti$Afstemningsomraade <- as.factor(homedata_opti$Afstemningsomraade)
-
-homedata_opti_clean <- na.omit(homedata_opti)
-
-# Uden logaritme (Husk at ekskludere Log_Pris_Salg fra prediktorerne)
-model_pris_opti <- lm(Pris_Salg ~ . - Log_Pris_Salg, data = homedata_opti_clean)
-
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log_opti <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_opti_clean)
-
-# Plot 1: Uden log
-plot(fitted(model_pris_opti), resid(model_pris_opti), 
-     xlab = "Fitted Values (Price)", 
-     ylab = "Residuals", 
-     main = "Normal Price")
-abline(h = 0, col = "red", lty = 2)
-
-# Plot 2: Med log 
-plot(fitted(model_log_opti), resid(model_log_opti), 
-     xlab = "Fitted Values (Log_price)", 
-     ylab = "Residuals", 
-     main = "Log Price")
-abline(h = 0, col = "red", lty = 2)
-
-vif(model_log_opti)
-
-summary(model_log_opti)
-```
-
-Backward test og Partial F-test
-```{r}
-model_step <- step( model_log_opti, direction ="backward")
-summary(model_step)
-```
-```{r}
-drop1(model_log_opti, test="F")
-```
-
-#####################################
-
-Laver ny model uden Corona, AntalRum, AntalPlan, Altan. (Kun meget lidt dårligere) 
-```{r}
-homedata_prime <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
+homedata_inflation2 <- homedata_inflation %>%
+  mutate(Log_Realpris_Salg = log10(Realpris_Salg)) %>%
+  select(EjdType, Realpris_Salg, Log_Realpris_Salg, Areal_Bolig, 
          Areal_GarageCarport, Areal_Grund, Areal_Kaelder, 
-         Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+          Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
          Alder, Salgsaar, Dist_skole, Afstemningsomraade)
 
-# Korrekt konvertering af faktorer direkte på homedata1
-homedata_prime$EjdType <- as.factor(homedata_prime$EjdType)
-homedata_prime$Ejd_Energimaerke <- as.factor(homedata_prime$Ejd_Energimaerke)
-homedata_prime$Afstemningsomraade <- as.factor(homedata_prime$Afstemningsomraade)
+homedata_inflation2$EjdType <- as.factor(homedata_inflation2$EjdType)
+homedata_inflation2$Ejd_Energimaerke <- as.factor(homedata_inflation2$Ejd_Energimaerke)
+homedata_inflation2$Afstemningsomraade <- as.factor(homedata_inflation2$Afstemningsomraade)
 
-homedata_prime_clean <- na.omit(homedata_prime)
+homedata_inflation_clean2 <- na.omit(homedata_inflation2)
 
-model_log_prime <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_prime_clean)
-summary(model_log_prime)
-```
-Undersøger om Designmatricen er fuld rank og n>p
-```{r}
-vif(model_log_prime)
-X <- model.matrix(model_log_prime)
-qr(X)$rank
-ncol(X)
-
-n <- nrow(X)
-p <- ncol(X)
-n>p
-
+model_inflation2 <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean2)
+summary(model_inflation2)
 ```
 
 
-
-
-
-
-Cross-Validation
-
-Repeated Cross-validation for model_log_opti
+Ikke outliers, men skal undersøges!
 ```{r}
-train_control2 <- trainControl(method="repeatedcv", number=10, repeats = 3)
-model2 <- train(
-  formula(model_log_opti),
-  data = homedata_opti_clean,
+homedata_inflation_clean2[c(52,147, 822, 1050, 1271, 1403)] 
+```
+```{r}
+homedata_inflation_clean2 %>%
+  arrange(Ejd_Opfoerelsesaar) %>%
+  slice_head(n = 10)
+```
+
+
+Repeated Cross-validation
+```{r}
+train_control <- trainControl(method="repeatedcv", number=10, repeats = 3)
+model <- train(
+  formula(model_inflation2),
+  data = homedata_inflation_clean2,
   method = "lm",
-  trControl = train_control2
+  trControl = train_control
 )
-print(model2)
+print(model)
 ```
 
-
-
-
-Repeated Cross-validation for model_log_prime (stort set ingen forskel)
+##################PLOTS##################
+##################PLOTS##################
+##################PLOTS##################
 ```{r}
-train_control3 <- trainControl(method="repeatedcv", number=10, repeats = 3)
-model3 <- train(
-  formula(model_log_prime),
-  data = homedata_prime_clean,
-  method = "lm",
-  trControl = train_control3
-)
-print(model3)
+plot(model_inflation2, which=1)
+plot(model_inflation2, which=2)
+plot(model_inflation2, which=3)
+plot(model_inflation2, which=4)
+plot(model_inflation2, which=5)
 ```
-
-
-
-Residual analyzes (Diagnostic plots)
-
+Residual vs fitted 
 ```{r}
-stud_res <- rstudent(model_log_prime)
 
-plot(homedata_prime_clean$Log_Pris_Salg, stud_res, ylab="Studentized Residuals", xlab="Log_Pris" )
-abline(h=c(-2,2))
+ggplot(augment(model_inflation2), aes(x = .fitted, y = .resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "blue", linewidth=1.1) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "loess", se = FALSE, color = "red", linewidth=1.1) +
+  labs(x = "Fitted values", y = "Residuals") +
+  theme_minimal()
 ```
-
-
+Scale-Location
 ```{r}
-plot(fitted(model_log_prime), rstudent(model_log_prime),
-     main = "Studentized Residuals vs Fitted",
-     xlab = "Fitted Values",
-     ylab = "Studentized Residuals")
-
-
-abline(h = c(-2, 2), col = "grey50", lty = 2)
-
-plot(fitted(model_log_prime), rstandard(model_log_prime),
-     main = "Standard Residuals vs Fitted",
-     xlab = "Fitted Values",
-     ylab = "Standard Residuals")
-
-
-abline(h = c(-2, 2), col = "grey50", lty = 2)
-```
-```{r}
-boxplot((stud_res),
-main = "Boxplot of Model Residuals",
-        ylab = "Residuals",
-        col = "lightblue",
-        border = "darkblue")
-
-# Optional: Add a horizontal reference line at 0
-abline(h = 0, col = "red", lty = 2)
-```
-
-Undersøger den med stor abs residual (SKAL VI UNDERSØGE FLERE?)
-```{r}
-abs_res <- abs(rstudent(model_log_prime)) 
-which(abs_res>4)
-homedata_prime_clean[c(24,970,1551),]
-```
-Ny model uden række 24
-```{r}
-homedata_prime_clean2 <- homedata_prime_clean[-24, ]
-model_log_prime2 <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_prime_clean2)
-summary(model_log_prime2)
-```
-
-
-
-```{r}
-residuals_prime2 <- residuals(model_log_prime2)
-
-qqnorm(residuals_prime2,
-       main = "Normal Q-Q Plot of Residuals UA",
-       xlab = "Theoretical Quantiles",
-       ylab = "Sample Quantiles")
-
-qqline(residuals_prime2, col = "grey50", lwd = 2)
-
-
-
-hist(residuals_prime2, prob = TRUE, main = "Distribution of Residuals", xlab = "Residuals", col = "lightblue")
-curve(dnorm(x, mean = mean(residuals_prime2), sd = sd(residuals_prime2)), add = TRUE, col = "red", lwd = 2)
-
-```
-```{r}
-#Verifies Homoscedasticity
-sqrt_abs_residuals <- sqrt(abs(residuals_prime2))
-plot(fitted(model_log_prime2),sqrt_abs_residuals,
-xlab="Fitted values",
-ylab="Square Root of Absolute Residuals",
-main="Scale-Location Plot"
-)
-lines(smooth.spline(fitted(model_log_prime2),sqrt_abs_residuals),col="red", lwd=2)
-```
-(Kan man zoom ud og vise cooks distance mere tydelig?)
-```{r}
-plot(hatvalues(model_log_prime2), rstandard(model_log_prime2),
-     xlab = "Leverage",
-     ylab = "Standardized residuals",
-     main = "Residuals vs Leverage")
-
-abline(h = 0, col = "red", lty = 2)
-
-# Inkluder cooks disatnce
-
-
-
-# Plot Residuals vs. Leverage with Cook's distance contours
-plot(model_log_prime2, which = 5)
-
-# Inspect exact values programmatically
-lev <- hatvalues(model_log_prime2)
-std_res <- rstandard(model_log_prime2)
-cook_d <- cooks.distance(model_log_prime2)
-
-# Flag observations with Cook's distance > 0.5
-which(cook_d > 0.5)
-```
-
-
-Leverage (Hvordan laver man de plots på side 59 i noterne?)
-```{r}
-n <- nobs(model_log_prime2)
-p <- length(coef(model_log_prime2))
-
-#Average
-threshold_Leverage2 <- 2*p/n
-
-hats2 <- data.frame(
-  observation2 = 1:length(hatvalues(model_log_prime2)),
-  leverage2 = hatvalues(model_log_prime2)
+plot_data <- data.frame(
+  inf_fitted = fitted(model_inflation2),
+  inf_residuals = rstandard(model_inflation2)
 )
 
-hats_sorted2 <- hats2[order(-hats2$leverage2), ]
-high_leverage2 <- hats_sorted2[
-  hats_sorted2$leverage2 > threshold_Leverage2, 
-]
+plot_data$sqrt_residuals <- sqrt(abs(plot_data$inf_residuals))
 
-# Udtræk observationsnumrene
-high_leverage_rows2 <- high_leverage2$observation2
-high_leverage_data2 <- homedata_opti[high_leverage_rows2, ]
-high_leverage_data2 <- cbind(Leverage2 = high_leverage2$leverage2, high_leverage_data2)
-high_leverage_data2
+ggplot(plot_data, aes(x = inf_fitted, y = sqrt_residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red",linewidth=1.1) +
+  labs(
+    title = "Scale-Location",
+    x = "Fitted values",
+    y = expression(sqrt("|Standardized residuals|"))
+  ) +
+  theme_minimal()
 ```
 
-
-
-###########################################
-
-Adjusted for inflation (Dårliger?)
+Residual vs leverage +cooks disatnce
 ```{r}
-CPI <- data.frame(
-  Salgsaar = c(2011,2012, 2013, 2014,2015,2016,2017,2018,2019,2020,2021,2022),
-  cpi = c(79.2,81.1375,81.21916667,81.3025, 81.36666667, 81.4175, 81.47583333, 81.53583333, 81.58, 81.605, 81.63583333, 81.6783333)
+
+cd_cont_pos <- function(leverage, level, model) {
+  sqrt(level * length(coef(model)) * (1 - leverage) / leverage)
+}
+
+cd_cont_neg <- function(leverage, level, model) {
+  -cd_cont_pos(leverage, level, model)
+}
+
+plot_data <- data.frame(
+  leverage = hatvalues(model_inflation2),
+  residuals = rstandard(model_inflation2)
 )
 
-homedata_aalborg2 <- homedata_aalborg %>%
-  left_join(CPI, by="Salgsaar")
-
-CPI_basis <- CPI$cpi[CPI$Salgsaar==2022]
-
-homedata_inflation <- homedata_aalborg2 %>%
-  mutate(Realpris=Pris_Salg*CPI_basis/cpi)
-
-```
-
-```{r}
-homedata_inflation <- homedata_inflation %>%
-  mutate(Log_PrisI_Salg = log(Realpris)) %>%
-  select(EjdType, Realpris, Log_PrisI_Salg, Areal_Bolig, 
-         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, 
-          Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Afstemningsomraade)
-
-# Korrekt konvertering af faktorer direkte på homedata1
-homedata_inflation$EjdType <- as.factor(homedata_inflation$EjdType)
-homedata_inflation$Ejd_Energimaerke <- as.factor(homedata_inflation$Ejd_Energimaerke)
-homedata_inflation$Afstemningsomraade <- as.factor(homedata_inflation$Afstemningsomraade)
-
-homedata_inflation_clean <- na.omit(homedata_inflation)
-
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log_inflation <- lm(Log_PrisI_Salg ~ . - Realpris, data = homedata_inflation_clean)
-
-summary(model_log_inflation)
-```
-
-Repeated Cross-validation for model_log_inflation
-```{r}
-train_control5 <- trainControl(method="repeatedcv", number=10, repeats = 3)
-model5 <- train(
-  formula(model_log_inflation),
-  data = homedata_inflation_clean,
-  method = "lm",
-  trControl = train_control5
+# Beregn Cook's distance-konturer
+cd_data <- data.frame(
+  leverage = seq(0.001, 0.8, length.out = 500)
 )
-print(model5)
-```
 
+cd_data$upper <- cd_cont_pos(cd_data$leverage, 0.5, model_inflation2)
+cd_data$lower <- cd_cont_neg(cd_data$leverage, 0.5, model_inflation2)
 
-Residual analyzes (Diagnostic plots)
-```{r}
-plot(fitted(model_log_inflation), rstudent(model_log_inflation),
-     main = "Studentized Residuals vs Fitted",
-     xlab = "Fitted Values",
-     ylab = "Studentized Residuals")
+# Plot
+ggplot(plot_data, aes(x = leverage, y = residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = upper),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = lower),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  coord_cartesian(xlim = c(0, 0.75), ylim = c(-5, 5)) +
+  labs(
+    title = "Residuals vs Leverage",
+    x = "Leverage",
+    y = "Standardized residuals"
+  ) +
+  
 
-
-abline(h = c(-2, 2), col = "grey50", lty = 2)
-
-plot(fitted(model_log_inflation), rstandard(model_log_inflation),
-     main = "Standard Residuals vs Fitted",
-     xlab = "Fitted Values",
-     ylab = "Standard Residuals")
-
-
-abline(h = c(-2, 2), col = "grey50", lty = 2)
-```
-```{r}
-residuals_inflation <- residuals(model_log_inflation)
-
-qqnorm(residuals_inflation,
-       main = "Normal Q-Q Plot of Residuals UA",
-       xlab = "Theoretical Quantiles",
-       ylab = "Sample Quantiles")
-
-qqline(residuals_inflation, col = "grey50", lwd = 2)
-
-
-
-hist(residuals_inflation, prob = TRUE, main = "Distribution of Residuals", xlab = "Residuals", col = "lightblue")
-curve(dnorm(x, mean = mean(residuals_inflation), sd = sd(residuals_inflation)), add = TRUE, col = "red", lwd = 2)
-
-```
-```{r}
-sqrt_abs_residuals_inflation <- sqrt(abs(residuals_inflation))
-plot(fitted(model_log_inflation),sqrt_abs_residuals_inflation,
-xlab="Fitted values",
-ylab="Square Root of Absolute Residuals",
-main="Scale-Location Plot"
+annotate(
+  "text",
+  x = 0.4,
+  y =-5,
+  label = "--- Cook's distance", color = "red"
+)+
+annotate(
+  "text",
+  x = 0.73,
+  y = 4,
+  label = "0.5", color = "red"
+)+
+  annotate(
+  "text",
+  x = 0.73,
+  y = -4,
+  label = "0.5", color = "red"
 )
-lines(smooth.spline(fitted(model_log_inflation),sqrt_abs_residuals_inflation),col="red", lwd=2)
+  theme_minimal()
 ```
+
+Checking Normal Distribution of Residuals
 
 ```{r}
-plot(hatvalues(model_log_inflation), rstandard(model_log_inflation),
-     xlab = "Leverage",
-     ylab = "Standardized residuals",
-     main = "Residuals vs Leverage")
+residuals_inf <- residuals(model_inflation2)
 
-abline(h = 0, col = "red", lty = 2)
+plot_data <- data.frame(residuals = residuals_inf)
 
-# Inkluder cooks disatnce
+ggplot(plot_data, aes(sample = residuals_inf)) +
+  stat_qq() +
+  stat_qq_line(color = "grey50", linewidth = 1) +
+  labs(
+    title = "Normal Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
 
-
-
-# Plot Residuals vs. Leverage with Cook's distance contours
-plot(model_log_inflation, which = 5)
-
-# Inspect exact values programmatically
-lev <- hatvalues(model_log_inflation)
-std_res <- rstandard(model_log_inflation)
-cook_d <- cooks.distance(model_log_inflation)
-
-# Flag observations with Cook's distance > 0.5
-which(cook_d > 0.5)
+ggplot(plot_data, aes(x = residuals_inf)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    fill = "lightblue",
+    color = "black",
+    bins = 30
+  ) +
+  stat_function(
+    fun = dnorm,
+    args = list(
+      mean = mean(residuals_inf),
+      sd = sd(residuals_inf)
+    ),
+    color = "red",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Distribution of Residuals",
+    x = "Residuals",
+    y = "Density"
+  ) +
+  theme_minimal()
 ```
+
 
 #####################################
 Pre-COVID
