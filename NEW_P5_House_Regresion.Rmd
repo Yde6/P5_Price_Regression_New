@@ -1,6 +1,4 @@
-#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY
-#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY
-#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY#NY
+
 
 ```{r}
 load("Homedata.Rda")
@@ -95,6 +93,7 @@ homedata_inflation_clean2 <- na.omit(homedata_inflation2)
 model_inflation2 <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean2)
 summary(model_inflation2)
 ```
+
 
 
 Ikke outliers, men skal undersøges!
