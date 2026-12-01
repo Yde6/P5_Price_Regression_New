@@ -96,23 +96,36 @@ summary(model_inflation2)
 
 
 
-Ikke outliers, men skal undersøges!
+
+
+De 3 observationer med højest Cook's distance
 ```{r}
-homedata_inflation_clean2[c(52,147, 822, 1050, 1271, 1403)] 
+homedata_inflation_clean2[c(52,147,361, 1271)] 
 ```
+Undersøger de 5 huse med størst Kælder areal
 ```{r}
 homedata_inflation_clean2 %>%
-  arrange(Ejd_Opfoerelsesaar) %>%
-  slice_head(n = 10)
+  arrange(desc(Areal_Kaelder)) %>%
+  slice_head(n = 5)
+  
 ```
 
+Endelig model uden observation 1271
+
+```{r}
+homedata_inflation_clean3 <-homedata_inflation_clean2  %>%
+  slice(-1271)
+
+model_inflation3 <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean3)
+summary(model_inflation3)
+```
 
 Repeated Cross-validation
 ```{r}
 train_control <- trainControl(method="repeatedcv", number=10, repeats = 3)
 model <- train(
-  formula(model_inflation2),
-  data = homedata_inflation_clean2,
+  formula(model_inflation3),
+  data = homedata_inflation_clean3,
   method = "lm",
   trControl = train_control
 )
@@ -158,6 +171,40 @@ ggplot(plot_data, aes(x = inf_fitted, y = sqrt_residuals)) +
   ) +
   theme_minimal()
 ```
+
+Cook's Distance
+```{r}
+df_cook <- data.frame(
+  obs = seq_along(cooks.distance(model_inflation2)),
+  label = names(cooks.distance(model_inflation2)),
+  cook = cooks.distance(model_inflation2)
+)
+
+if (is.null(df_cook$label) || any(df_cook$label == "")) {
+  df_cook$label <- as.character(df_cook$obs)
+}
+
+top_obs <- df_cook %>%
+  slice_max(order_by = cook, n = 4)
+
+ggplot(df_cook, aes(x = obs, y = cook)) +
+  geom_segment(aes(xend = obs, yend = 0), linewidth = 0.6) +
+  geom_point(size = 1) +
+  geom_text(
+    data = top_obs,
+    aes(label = label),
+    vjust = -0.6,
+    size = 3.5
+  ) +
+  expand_limits(y = max(df_cook$cook) * 1.12) +
+  labs(
+    title = "Cook's distance",
+    x = "Obs. number",
+    y = "Cook's distance"
+  ) +
+  theme_classic()
+```
+
 
 Residual vs leverage +cooks disatnce
 ```{r}
@@ -271,45 +318,312 @@ ggplot(plot_data, aes(x = residuals_inf)) +
 ```
 
 
-#####################################
-Pre-COVID
 
+##################Uden Toiletter##################
+##################Uden Toiletter##################
+##################Uden Toiletter##################
+
+Aalborg Model, adjusted for inflation Uden Toiletter
 ```{r}
 homedata_aalborg <- homedata %>%
-  filter(KommuneNavn == "Aalborg",
-         between(Salgsaar, 2011, 2019))
+  filter(KommuneNavn == "Aalborg")#%>%
 
-homedata_COVID <- homedata_aalborg %>%
-  mutate(Log_Pris_Salg = log(Pris_Salg)) %>%
-  select(EjdType, Pris_Salg, Log_Pris_Salg, Areal_Bolig, 
-         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, 
-         Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
-         Alder, Salgsaar, Dist_skole, Afstemningsomraade)
+CPI_df <- data.frame(
+  Salgsaar = c(2011,2012, 2013, 2014,2015,2016,2017,2018,2019,2020,2021,2022),
+  CPI_reference = c(79.2,81.1375,81.21916667,81.3025, 81.36666667, 81.4175, 81.47583333, 81.53583333, 81.58, 81.605, 81.63583333, 81.6783333)
+)
+
+homedata_aalborg2 <- homedata_aalborg %>%
+  left_join(CPI_df, by="Salgsaar")
+
+CPI_target <- CPI_df$CPI_reference[CPI_df$Salgsaar==2022]
+
+homedata_inflation <- homedata_aalborg2 %>%
+  mutate(Realpris_Salg=Pris_Salg*CPI_target/CPI_reference)
+
+
+homedata_inflation1Z <- homedata_inflation %>%
+  mutate(Log_Realpris_Salg = log10(Realpris_Salg)) %>%
+  select(EjdType, Realpris_Salg, Log_Realpris_Salg, Areal_Bolig, 
+         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
+         Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+         Alder, Salgsaar, Dist_skole,  Dist_raadhus, Afstemningsomraade, corona)
 
 # Korrekt konvertering af faktorer direkte på homedata1
-homedata_COVID$EjdType <- as.factor(homedata_COVID$EjdType)
-homedata_COVID$Ejd_Energimaerke <- as.factor(homedata_COVID$Ejd_Energimaerke)
-homedata_COVID$Afstemningsomraade <- as.factor(homedata_COVID$Afstemningsomraade)
+homedata_inflation1Z$EjdType <- as.factor(homedata_inflation1Z$EjdType)
+homedata_inflation1Z$Ejd_Energimaerke <- as.factor(homedata_inflation1Z$Ejd_Energimaerke)
+homedata_inflation1Z$Afstemningsomraade <- as.factor(homedata_inflation1Z$Afstemningsomraade)
 
-homedata_COVID_clean <- na.omit(homedata_COVID)
+homedata_inflation_clean1Z <- na.omit(homedata_inflation1Z)
+
+model_inflation1Z <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean1Z)
+summary(model_inflation1Z)
+```
+
+Multocollinearity
+```{r}
+vif(model_inflation1Z)
+```
+
+Undersøger forholdet mellem Dist_raadhus og Afstmeningsomraader. (Meget høj korrelation)
+```{r}
+model_geo <- lm(
+  Dist_raadhus ~ Afstemningsomraade,
+  data = homedata_inflation_clean1Z
+)
+
+summary(model_geo)
+```
+
+ny model uden Dist_raadhus
+```{r}
+model_inflation_NoRaadhusZ <- lm(Log_Realpris_Salg ~ .-Realpris_Salg- Dist_raadhus, data = homedata_inflation_clean1Z)
+```
+
+Partial F-test
+```{r}
+drop1(model_inflation_NoRaadhusZ, test="F")
+```
+ Ny model uden  Altan, AnatlPlan, AntalRum, Corona
+```{r}
+homedata_inflation2Z <- homedata_inflation %>%
+  mutate(Log_Realpris_Salg = log10(Realpris_Salg)) %>%
+  select(EjdType, Realpris_Salg, Log_Realpris_Salg, Areal_Bolig, 
+         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, 
+          Ejd_AntalSoveVaerelser, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+         Alder, Salgsaar, Dist_skole, Afstemningsomraade)
+
+homedata_inflation2Z$EjdType <- as.factor(homedata_inflation2Z$EjdType)
+homedata_inflation2Z$Ejd_Energimaerke <- as.factor(homedata_inflation2Z$Ejd_Energimaerke)
+homedata_inflation2Z$Afstemningsomraade <- as.factor(homedata_inflation2Z$Afstemningsomraade)
+
+homedata_inflation_clean2Z <- na.omit(homedata_inflation2Z)
+
+model_inflation2Z <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean2Z)
+summary(model_inflation2Z)
+```
 
 
-# Med logaritme (Husk at ekskludere den oprindelige Pris_Salg)
-model_log_COVID <- lm(Log_Pris_Salg ~ . - Pris_Salg, data = homedata_COVID_clean)
 
-summary(model_log_COVID)
+
+Repeated Cross-validation
+```{r}
+train_control <- trainControl(method="repeatedcv", number=10, repeats = 3)
+modelZ <- train(
+  formula(model_inflation2Z),
+  data = homedata_inflation_clean2Z,
+  method = "lm",
+  trControl = train_control
+)
+print(modelZ)
+```
+
+
+
+De 3 observationer med højest Cook's distance
+```{r}
+homedata_inflation_clean2[c(52,147,361, 1271)] 
 ```
 
 ```{r}
-train_control_COVID <- trainControl(method="repeatedcv", number=10, repeats = 3)
-model_COVID <- train(
-  formula(model_log_COVID),
-  data = homedata_COVID_clean,
-  method = "lm",
-  trControl = train_control_COVID
-)
-print(model_COVID)
+homedata_inflation_clean2 %>%
+  arrange(desc(Areal_Kaelder)) %>%
+  slice_head(n = 5)
+  
 ```
+
+
+##################PLOTS2##################
+##################PLOTS2##################
+##################PLOTS2##################
+```{r}
+plot(model_inflation2Z, which=1)
+plot(model_inflation2Z, which=2)
+plot(model_inflation2Z, which=3)
+plot(model_inflation2Z, which=4)
+plot(model_inflation2Z, which=5)
+```
+Residual vs fitted 
+```{r}
+
+ggplot(augment(model_inflation2Z), aes(x = .fitted, y = .resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "blue", linewidth=1.1) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "loess", se = FALSE, color = "red", linewidth=1.1) +
+  labs(x = "Fitted values", y = "Residuals") +
+  theme_minimal()
+```
+Scale-Location
+```{r}
+plot_data <- data.frame(
+  inf_fitted = fitted(model_inflation2Z),
+  inf_residuals = rstandard(model_inflation2Z)
+)
+
+plot_data$sqrt_residuals <- sqrt(abs(plot_data$inf_residuals))
+
+ggplot(plot_data, aes(x = inf_fitted, y = sqrt_residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red",linewidth=1.1) +
+  labs(
+    title = "Scale-Location",
+    x = "Fitted values",
+    y = expression(sqrt("|Standardized residuals|"))
+  ) +
+  theme_minimal()
+```
+
+Cook's Distance
+```{r}
+df_cook <- data.frame(
+  obs = seq_along(cooks.distance(model_inflation2Z)),
+  label = names(cooks.distance(model_inflation2Z)),
+  cook = cooks.distance(model_inflation2Z)
+)
+
+if (is.null(df_cook$label) || any(df_cook$label == "")) {
+  df_cook$label <- as.character(df_cook$obs)
+}
+
+top_obs <- df_cook %>%
+  slice_max(order_by = cook, n = 4)
+
+ggplot(df_cook, aes(x = obs, y = cook)) +
+  geom_segment(aes(xend = obs, yend = 0), linewidth = 0.6) +
+  geom_point(size = 1) +
+  geom_text(
+    data = top_obs,
+    aes(label = label),
+    vjust = -0.6,
+    size = 3.5
+  ) +
+  expand_limits(y = max(df_cook$cook) * 1.12) +
+  labs(
+    title = "Cook's distance",
+    x = "Obs. number",
+    y = "Cook's distance"
+  ) +
+  theme_classic()
+```
+
+```{r}
+homedata_inflation_clean2Z[1419] 
+```
+
+Residual vs leverage +cooks disatnce
+```{r}
+
+cd_cont_pos <- function(leverage, level, model) {
+  sqrt(level * length(coef(model)) * (1 - leverage) / leverage)
+}
+
+cd_cont_neg <- function(leverage, level, model) {
+  -cd_cont_pos(leverage, level, model)
+}
+
+plot_data <- data.frame(
+  leverage = hatvalues(model_inflation2Z),
+  residuals = rstandard(model_inflation2Z)
+)
+
+# Beregn Cook's distance-konturer
+cd_data <- data.frame(
+  leverage = seq(0.001, 0.8, length.out = 500)
+)
+
+cd_data$upper <- cd_cont_pos(cd_data$leverage, 0.5, model_inflation2Z)
+cd_data$lower <- cd_cont_neg(cd_data$leverage, 0.5, model_inflation2Z)
+
+# Plot
+ggplot(plot_data, aes(x = leverage, y = residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = upper),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = lower),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  coord_cartesian(xlim = c(0, 0.75), ylim = c(-5, 5)) +
+  labs(
+    title = "Residuals vs Leverage",
+    x = "Leverage",
+    y = "Standardized residuals"
+  ) +
+  
+
+annotate(
+  "text",
+  x = 0.4,
+  y =-5,
+  label = "--- Cook's distance", color = "red"
+)+
+annotate(
+  "text",
+  x = 0.73,
+  y = 4,
+  label = "0.5", color = "red"
+)+
+  annotate(
+  "text",
+  x = 0.73,
+  y = -4,
+  label = "0.5", color = "red"
+)
+  theme_minimal()
+```
+
+Checking Normal Distribution of Residuals
+
+```{r}
+residuals_infZ <- residuals(model_inflation2Z)
+
+plot_data <- data.frame(residuals = residuals_infZ)
+
+ggplot(plot_data, aes(sample = residuals_infZ)) +
+  stat_qq() +
+  stat_qq_line(color = "grey50", linewidth = 1) +
+  labs(
+    title = "Normal Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+
+ggplot(plot_data, aes(x = residuals_infZ)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    fill = "lightblue",
+    color = "black",
+    bins = 30
+  ) +
+  stat_function(
+    fun = dnorm,
+    args = list(
+      mean = mean(residuals_infZ),
+      sd = sd(residuals_infZ)
+    ),
+    color = "red",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Distribution of Residuals",
+    x = "Residuals",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+
+
+
 
 
 
