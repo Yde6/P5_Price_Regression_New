@@ -1,0 +1,613 @@
+
+
+```{r}
+load("Homedata.Rda")
+library(dplyr)
+library(ggplot2)
+library(glmnet)
+library(car)
+library(corrplot)
+library(ggpubr)
+library(caret)
+library(broom)
+library(ggfortify)
+library(ellipse)
+library(reshape2)
+```
+
+Aalborg Model, adjusted for inflation (Alle udvalgte variabler)
+```{r}
+homedata_aalborg <- homedata %>%
+  filter(KommuneNavn == "Aalborg")#%>%
+  #filter(EjdType != "Andelsbolig")
+
+CPI_df <- data.frame(
+  Salgsaar = c(2011,2012, 2013, 2014,2015,2016,2017,2018,2019,2020,2021,2022),
+  CPI_reference = c(79.2,81.1375,81.21916667,81.3025, 81.36666667, 81.4175, 81.47583333, 81.53583333, 81.58, 81.605, 81.63583333, 81.6783333)
+)
+
+homedata_aalborg2 <- homedata_aalborg %>%
+  left_join(CPI_df, by="Salgsaar")
+
+CPI_target <- CPI_df$CPI_reference[CPI_df$Salgsaar==2022]
+
+homedata_inflation <- homedata_aalborg2 %>%
+  mutate(Realpris_Salg=Pris_Salg*CPI_target/CPI_reference)
+
+
+homedata_inflation1 <- homedata_inflation %>%
+  mutate(Log_Realpris_Salg = log10(Realpris_Salg)) %>%
+  select(EjdType, Realpris_Salg, Log_Realpris_Salg, Areal_Bolig, 
+         Areal_GarageCarport, Areal_Grund, Areal_Kaelder, Ejd_Altan, Ejd_AntalPlan, 
+         Ejd_AntalRum, Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+         Alder, Salgsaar, Dist_skole, Dist_raadhus,  Afstemningsomraade, corona)
+
+# Korrekt konvertering af faktorer direkte på homedata1
+homedata_inflation1$EjdType <- as.factor(homedata_inflation1$EjdType)
+homedata_inflation1$Ejd_Energimaerke <- as.factor(homedata_inflation1$Ejd_Energimaerke)
+homedata_inflation1$Afstemningsomraade <- as.factor(homedata_inflation1$Afstemningsomraade)
+
+homedata_inflation_clean1 <- na.omit(homedata_inflation1)
+```
+
+
+
+Undersøger Afstemningområder og Engiærke
+```{r}
+#Afstemningomraader
+area_count <- as.data.frame(
+  sort(table(homedata_inflation_clean1$Afstemningsomraade),
+       decreasing = TRUE)
+)
+
+colnames(area_count) <- c("Afstemningsomraade", "Antal")
+
+summary(area_count$Antal)
+
+ggplot(area_count, aes(x = Antal)) +
+  geom_histogram(color="black", fill="grey50") + 
+  labs(
+    x = "Number of sold houses",
+    y = "Number of voting areas"
+  ) +
+  theme_minimal()
+
+#Energimærke
+energy_count <- as.data.frame(
+  table(homedata_inflation_clean1$Ejd_Energimaerke)
+)
+
+colnames(energy_count) <- c("Energimaerke", "Antal")
+
+summary(energy_count$Antal)
+
+ggplot(energy_count, aes(x = Energimaerke, y = Antal)) +
+  geom_col(color = "black", fill = "grey50", bins=13, width=0.4) +
+  labs(
+    x = "Energy lable",
+    y = "Number of sold houses"
+  ) +
+  theme_minimal()
+
+as.data.frame(sort(table(homedata_inflation_clean1$Afstemningsomraade), decreasing = TRUE))
+as.data.frame(sort(table(homedata_inflation_clean1$Ejd_Energimaerke), decreasing = TRUE))
+```
+
+Fjerner observationer uden for threshold. 
+```{r}
+remove_areas <- c("Aalborghallen", "Ferslev Skolehal", "Nordkraft", "PFA Kollegiet i Nørresundby", "Mou Hotel", "Ulstedhallen", "Sønderbroskolen", "Vesterkærets Skole", "HF&VUC Nord, Godsbanen", "Idrætscentret Kongerslev")
+
+remove_energy <- c("A2", "A2020", "A", "A1")
+
+homedata_inflation_clean1 <- homedata_inflation_clean1 %>%
+  filter(
+    !Afstemningsomraade %in% remove_areas,
+    !Ejd_Energimaerke %in% remove_energy
+  )
+```
+
+
+Første model
+```{r}
+model_inflation1 <- lm(Log_Realpris_Salg ~ .-Realpris_Salg, data = homedata_inflation_clean1)
+```
+
+ Residuals for Normal pris Vs Log Pris
+```{r}
+model_inflation1 <- lm(Log_Realpris_Salg ~ . - Realpris_Salg, data = homedata_inflation_clean1)
+model_temp <- lm(Realpris_Salg ~ . - Log_Realpris_Salg, data = homedata_inflation_clean1)
+
+# Hjælpefunktion der centrerer 0 midt på y-aksen med lige mange intervaller over og under
+sym_y_scale <- function(residuals, n_each_side = 3) {
+  max_abs <- max(abs(residuals), na.rm = TRUE)
+  # Finder pæne intervaller ud fra den største absolutte residualværdi
+  pos_breaks <- pretty(c(0, max_abs), n = n_each_side)
+  limit <- max(pos_breaks)
+  all_breaks <- c(-rev(pos_breaks[-1]), 0, pos_breaks[-1])
+  
+  scale_y_continuous(
+    limits = c(-limit, limit),
+    breaks = all_breaks,
+    expand = c(0, 0) # Sikrer at 0 ligger helt præcist i midten
+  )
+}
+
+p1 <- ggplot(model_inflation1, aes(x = .fitted, y = .resid)) +
+  geom_point() +
+  geom_hline(yintercept = 0) +
+  sym_y_scale(resid(model_inflation1), n_each_side = 3) +
+  labs( x = "Fitted Values", y = "Residuals")
+
+p2 <- ggplot(model_temp, aes(x = .fitted, y = .resid)) +
+  geom_point() +
+  geom_hline(yintercept = 0) +
+  sym_y_scale(resid(model_temp), n_each_side = 3) +
+  labs(x = "Fitted Values", y = "Residuals")
+p1
+p2
+```
+
+
+
+ Heatmap for den første model (kun numeriske variabler)
+```{r}
+set.seed(42)
+# All numeric varaibler
+# ── 1. Compute Pearson and Spearman matrices ────────────
+vars <- c("Areal_Bolig", "Areal_Grund", "Areal_GarageCarport", "Areal_Kaelder",  "Ejd_AntalRum", "Ejd_AntalSoveVaerelser", "Ejd_AntalToiletter", "Ejd_Opfoerelsesaar", "Ejd_AntalPlan", "Alder", "Salgsaar", "Dist_skole", "Dist_raadhus",  "corona")
+df <- homedata_inflation_clean1[, ..vars]
+
+cor_pearson  <- cor(df, method = "pearson")
+cor_spearman <- cor(df, method = "spearman")
+
+cat("Pearson Correlation Matrix (first 4 vars):\n")
+print(round(cor_pearson[1:4, 1:4], 3))
+cat("\nSpearman Correlation Matrix (first 4 vars):\n")
+print(round(cor_spearman[1:4, 1:4], 3))
+
+# ── 2. Identify multicollinearity ──────────────────────
+cat("\n── Multicollinearity Check ──\n")
+high_cor <- which(abs(cor_pearson) > 0.8 & cor_pearson != 1, arr.ind = TRUE)
+for (i in seq_len(nrow(high_cor))) {
+  r <- high_cor[i, 1]
+  cc <- high_cor[i, 2]
+  if (r < cc) {
+    cat(sprintf("%s & %s: r = %.3f\n",
+        vars[r], vars[cc], cor_pearson[r, cc]))
+  }
+}
+
+# ── 3. Hierarchical clustering of variables ─────────────
+dist_mat <- as.dist(1 - abs(cor_pearson))
+hc <- hclust(dist_mat, method = "complete")
+cat("\nCluster dendrogram order:\n")
+cat(vars[hc$order], sep = " -> ")
+cat("\n")
+
+# Reorder correlation matrix by clustering
+ord <- hc$order
+cor_ordered <- cor_pearson[ord, ord]
+
+# ── 4. Publication-quality heatmap ──────────────────────
+melted <- melt(cor_ordered)
+colnames(melted) <- c("Var1", "Var2", "value")
+
+p <- ggplot(melted, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = sprintf("%.2f", value)), size = 3.2) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "white", high = "#B2182B",
+    midpoint = 0, limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  labs(
+    title = "Pearson Correlation Heatmap",
+    subtitle = "Variables reordered by hierarchical clustering",
+    x = "", y = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, color = "#555")
+  ) +
+  coord_fixed()
+print(p)
+```
+
+
+
+Undersøger Multocollinearity
+```{r}
+vif(model_inflation1)
+```
+
+Undersøger forholdet mellem Dist_raadhus og Afstmeningsomraader. (Meget høj korrelation)
+```{r}
+model_geo <- lm(
+  Dist_raadhus ~ Afstemningsomraade,
+  data = homedata_inflation_clean1
+)
+
+#summary(model_geo)
+```
+
+ny model uden Dist_raadhus
+```{r}
+model_inflation_NoRaadhus <- lm(Log_Realpris_Salg ~ .-Realpris_Salg-Dist_raadhus, data = homedata_inflation_clean1)
+```
+
+Partial F-test og AIC
+```{r}
+AIC(model_inflation_NoRaadhus)
+drop1(model_inflation_NoRaadhus, test="F")
+```
+
+ 
+ Ny model uden Garagecarport, Altan, AnatlPlan, AntalRum, Corona og raadhus
+```{r}
+homedata_inflation2 <- homedata_inflation_clean1 %>%
+  select(EjdType, Log_Realpris_Salg, Areal_Bolig, 
+         Areal_Grund, Areal_Kaelder, 
+          Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+         Alder, Salgsaar, Dist_skole, Afstemningsomraade)
+
+#homedata_inflation2$EjdType <- as.factor(homedata_inflation2$EjdType)
+#homedata_inflation2$Ejd_Energimaerke <- as.factor(homedata_inflation2$Ejd_Energimaerke)
+#homedata_inflation2$Afstemningsomraade <- #as.factor(homedata_inflation2$Afstemningsomraade)
+
+#homedata_inflation2 <- na.omit(homedata_inflation2)
+
+model_inflation2 <- lm(Log_Realpris_Salg ~ ., data = homedata_inflation2)
+#summary(model_inflation2)
+```
+
+Residual analyse
+```{r}
+plot(model_inflation2, which=1)
+plot(model_inflation2, which=2)
+plot(model_inflation2, which=3)
+plot(model_inflation2, which=4)
+plot(model_inflation2, which=5)
+```
+Residual vs fitted 
+```{r}
+
+ggplot(augment(model_inflation2), aes(x = .fitted, y = .resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "blue", linewidth=1.1) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "loess", se = FALSE, color = "red", linewidth=1.1) +
+  labs(x = "Fitted values", y = "Residuals") +
+  theme_minimal()
+```
+Scale-Location
+```{r}
+plot_data <- data.frame(
+  inf_fitted = fitted(model_inflation2),
+  inf_residuals = rstandard(model_inflation2)
+)
+
+plot_data$sqrt_residuals <- sqrt(abs(plot_data$inf_residuals))
+
+ggplot(plot_data, aes(x = inf_fitted, y = sqrt_residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red",linewidth=1.1) +
+  labs(
+    title = "Scale-Location",
+    x = "Fitted values",
+    y = expression(sqrt("|Standardized residuals|"))
+  ) +
+  theme_minimal()
+```
+
+Checking Normal Distribution of Residuals
+
+```{r}
+residuals_inf <- residuals(model_inflation2)
+
+plot_data <- data.frame(residuals = residuals_inf)
+
+ggplot(plot_data, aes(sample = residuals_inf)) +
+  stat_qq() +
+  stat_qq_line(color = "grey50", linewidth = 1) +
+  labs(
+    title = "Normal Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+
+ggplot(plot_data, aes(x = residuals_inf)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    fill = "grey50",
+    color = "black",
+    bins = 30
+  ) +
+  stat_function(
+    fun = dnorm,
+    args = list(
+      mean = mean(residuals_inf),
+      sd = sd(residuals_inf)
+    ),
+    color = "red",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Distribution of Residuals",
+    x = "Residuals",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+Residual vs leverage +cooks disatnce
+```{r}
+
+cd_cont_pos <- function(leverage, level, model) {
+  sqrt(level * length(coef(model)) * (1 - leverage) / leverage)
+}
+
+cd_cont_neg <- function(leverage, level, model) {
+  -cd_cont_pos(leverage, level, model)
+}
+
+plot_data <- data.frame(
+  leverage = hatvalues(model_inflation2),
+  residuals = rstandard(model_inflation2)
+)
+
+# Beregn Cook's distance-konturer
+cd_data <- data.frame(
+  leverage = seq(0.001, 0.8, length.out = 500)
+)
+
+cd_data$upper <- cd_cont_pos(cd_data$leverage, 0.5, model_inflation2)
+cd_data$lower <- cd_cont_neg(cd_data$leverage, 0.5, model_inflation2)
+
+# Plot
+ggplot(plot_data, aes(x = leverage, y = residuals)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = upper),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  geom_line(
+    data = cd_data,
+    aes(x = leverage, y = lower),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  coord_cartesian(xlim = c(0, 0.75), ylim = c(-5, 5)) +
+  labs(
+    title = "Residuals vs Leverage",
+    x = "Leverage",
+    y = "Standardized residuals"
+  ) +
+  
+
+annotate(
+  "text",
+  x = 0.4,
+  y =-5,
+  label = "--- Cook's distance", color = "red"
+)+
+annotate(
+  "text",
+  x = 0.73,
+  y = 4,
+  label = "0.5", color = "red"
+)+
+  annotate(
+  "text",
+  x = 0.73,
+  y = -4,
+  label = "0.5", color = "red"
+)
+  theme_minimal()
+```
+Cook's Distance
+```{r}
+df_cook <- data.frame(
+  obs = seq_along(cooks.distance(model_inflation2)),
+  label = names(cooks.distance(model_inflation2)),
+  cook = cooks.distance(model_inflation2)
+)
+
+if (is.null(df_cook$label) || any(df_cook$label == "")) {
+  df_cook$label <- as.character(df_cook$obs)
+}
+
+top_obs <- df_cook %>%
+  slice_max(order_by = cook, n = 5)
+
+ggplot(df_cook, aes(x = obs, y = cook)) +
+  geom_segment(aes(xend = obs, yend = 0), linewidth = 0.6) +
+  geom_point(size = 1) +
+  geom_text(
+    data = top_obs,
+    aes(label = label),
+    vjust = -0.6,
+    size = 3.5
+  ) +
+  expand_limits(y = max(df_cook$cook) * 1.12) +
+  labs(
+    title = "Cook's distance",
+    x = "Obs. number",
+    y = "Cook's distance"
+  ) +
+  theme_classic()
+```
+
+
+
+De 5 observationer med højest Cook's distance
+```{r}
+homedata_inflation2[c(51,144,156, 753,842)] 
+```
+
+
+
+
+Variabel Transformering Plot
+```{r}
+#Fjerne variablerne som er factor da de ikke kan vises på traditionel vis
+model_Trans <-  lm(Log_Realpris_Salg ~ .-EjdType-Ejd_Energimaerke-Afstemningsomraade, data = homedata_inflation2)
+```
+
+```{r}
+crPlots(model_Trans, terms = "Areal_Bolig")
+crPlots(model_Trans, terms = "Areal_Grund")
+crPlots(model_Trans, terms = "Areal_Kaelder")
+crPlots(model_Trans, terms = "Ejd_AntalSoveVaerelser")
+crPlots(model_Trans, terms = "Ejd_AntalToiletter")
+crPlots(model_Trans, terms = "Ejd_Opfoerelsesaar")
+crPlots(model_Trans, terms = "Alder")
+crPlots(model_Trans, terms = "Salgsaar")
+crPlots(model_Trans, terms = "Dist_skole")
+```
+
+Final model med log-trasformation af Areal_Grund
+
+```{r}
+homedata_Final <- homedata_inflation2 %>%
+  mutate(Log_Areal_Grund = log10(Areal_Grund)) %>%
+  select(EjdType, Log_Realpris_Salg, Areal_Bolig, 
+         Log_Areal_Grund, Areal_Kaelder, 
+          Ejd_AntalSoveVaerelser, Ejd_AntalToiletter, Ejd_Energimaerke, Ejd_Opfoerelsesaar, 
+         Alder, Salgsaar, Dist_skole, Afstemningsomraade)
+
+model_Final <- lm(Log_Realpris_Salg ~ ., data = homedata_Final)
+summary(model_Final)
+
+```
+
+
+Partial plot for log-transformeret Areal_grund
+```{r}
+crPlots(model_Final, terms = "Log_Areal_Grund")
+```
+
+
+Repeated Cross-validation
+```{r}
+#Cross-validation
+train_control <- trainControl(method="repeatedcv", number=10, repeats = 3)
+modelCV <- train(
+  formula(model_Final),
+  data = homedata_Final,
+  method = "lm",
+  trControl = train_control
+)
+print(modelCV)
+```
+
+Heatmap for den endelige model (model_Final)
+```{r}
+set.seed(42)
+# All numeric varaibler
+# ── 1. Compute Pearson and Spearman matrices ────────────
+vars <- c("Areal_Bolig", "Log_Areal_Grund",  "Areal_Kaelder", "Ejd_AntalSoveVaerelser", "Ejd_AntalToiletter", "Ejd_Opfoerelsesaar", "Alder", "Salgsaar", "Dist_skole")
+df <- homedata_Final[, ..vars]
+
+cor_pearson  <- cor(df, method = "pearson")
+cor_spearman <- cor(df, method = "spearman")
+
+cat("Pearson Correlation Matrix (first 4 vars):\n")
+print(round(cor_pearson[1:4, 1:4], 3))
+cat("\nSpearman Correlation Matrix (first 4 vars):\n")
+print(round(cor_spearman[1:4, 1:4], 3))
+
+# ── 2. Identify multicollinearity ──────────────────────
+cat("\n── Multicollinearity Check ──\n")
+high_cor <- which(abs(cor_pearson) > 0.8 & cor_pearson != 1, arr.ind = TRUE)
+for (i in seq_len(nrow(high_cor))) {
+  r <- high_cor[i, 1]
+  cc <- high_cor[i, 2]
+  if (r < cc) {
+    cat(sprintf("%s & %s: r = %.3f\n",
+        vars[r], vars[cc], cor_pearson[r, cc]))
+  }
+}
+
+# ── 3. Hierarchical clustering of variables ─────────────
+dist_mat <- as.dist(1 - abs(cor_pearson))
+hc <- hclust(dist_mat, method = "complete")
+cat("\nCluster dendrogram order:\n")
+cat(vars[hc$order], sep = " -> ")
+cat("\n")
+
+# Reorder correlation matrix by clustering
+ord <- hc$order
+cor_ordered <- cor_pearson[ord, ord]
+
+# ── 4. Publication-quality heatmap ──────────────────────
+melted <- melt(cor_ordered)
+colnames(melted) <- c("Var1", "Var2", "value")
+
+p <- ggplot(melted, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = sprintf("%.2f", value)), size = 3.2) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "white", high = "#B2182B",
+    midpoint = 0, limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  labs(
+    title = "Pearson Correlation Heatmap Final Model",
+    subtitle = "Variables reordered by hierarchical clustering",
+    x = "", y = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, color = "#555")
+  ) +
+  coord_fixed()
+print(p)
+```
+
+
+Konfidens ellipser
+
+```{r}
+#Elipse funktion
+plot_confidence_ellipse <- function(model, var1, var2, level = 0.95) {
+
+  vars <- c(var1, var2)
+
+  ell <- ellipse(model, which = vars, level = level)
+
+  plot(ell,
+       type = "l",
+       xlab = bquote(hat(beta)* ":"*.(var1)),
+       ylab = bquote(hat(beta)* ":"*.(var2)),
+       main = paste(level * 100, "% Confidence Ellipse"),
+       lwd = 2)
+
+  points(coef(model)[vars[1]], coef(model)[vars[2]],
+         pch = 19)
+}
+
+#Plot elipserne
+plot_confidence_ellipse(
+  model = model_Final,
+  var1 = "Salgsaar",
+  var2 = "Areal_Kaelder",
+  level = 0.95
+)
+```
+
+
+
+
+
+
+
+
+
