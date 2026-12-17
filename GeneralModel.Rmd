@@ -1,0 +1,1857 @@
+---
+title: "Boligpriser – dataforberedelse og regressionsanalyse"
+output: html_document
+---
+
+# 1. Indlæs biblioteker
+
+```{r setup, message=FALSE, warning=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(tibble)
+library(car)
+
+set.seed(123)
+```
+
+# 2. Indlæs data og klargør renter
+
+Angiv filstierne nedenfor. Boligdatafilen er `homedata.csv`. Bankrente- og realkreditrentefilerne skal også være tilgængelige.
+
+```{r}
+fil_homedata <- "homedata.csv"
+fil_bankrente <- "Rentebank.csv"
+fil_realkreditrente <- "realkreditrente.csv"
+
+stopifnot(
+  file.exists(fil_homedata),
+  file.exists(fil_bankrente),
+  file.exists(fil_realkreditrente)
+)
+
+homedata <- read.csv(fil_homedata, stringsAsFactors = FALSE)
+rente_bank <- read.csv2(fil_bankrente, stringsAsFactors = FALSE)
+
+rente_realkredit_raw <- read.csv(
+  fil_realkreditrente,
+  fileEncoding = "Windows-1252",
+  skip = 3,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+# Realkreditrenten ligger i tredje datarække i den oprindelige fil.
+rente_realkredit <- data.frame(
+  tidsperiode = names(rente_realkredit_raw)[-1],
+  rente_realkredit = as.numeric(unlist(rente_realkredit_raw[3, -1]))
+) %>%
+  filter(!is.na(rente_realkredit))
+
+homedata$Pris_Salg <- as.numeric(homedata$Pris_Salg)
+rente_bank$bankrente <- as.numeric(rente_bank$bankrente)
+
+# CPI-reference (årlig inflation i procent).
+inflation <- data.frame(
+  Salgsaar = 2010:2025,
+  CPI_reference = c(
+    2.3, 2.8, 2.4, 0.8, 0.6, 0.5, 0.3, 1.1,
+    0.8, 0.8, 0.4, 1.9, 7.7, 3.3, 1.4, 1.9
+  )
+)
+```
+
+# 3. Tilføj inflation, bankrente og realkreditrente
+
+```{r}
+homedata_tilfoejelser <- homedata %>%
+  mutate(
+    KvartalNummer = case_when(
+      Salgsmaaned %in% c("Januar", "Februar", "Marts") ~ "K1",
+      Salgsmaaned %in% c("April", "Maj", "Juni") ~ "K2",
+      Salgsmaaned %in% c("Juli", "August", "September") ~ "K3",
+      Salgsmaaned %in% c("Oktober", "November", "December") ~ "K4",
+      TRUE ~ NA_character_
+    ),
+    tidsperiode = paste0(Salgsaar, KvartalNummer)
+  )
+
+# Beregn CPI-indeks med 2022 = 100.
+inflation <- inflation %>%
+  arrange(Salgsaar) %>%
+  mutate(
+    CPI_indeks = vapply(Salgsaar, function(aar) {
+      if (aar == 2022) {
+        100
+      } else if (aar < 2022) {
+        100 / prod(1 + CPI_reference[Salgsaar > aar & Salgsaar <= 2022] / 100)
+      } else {
+        100 * prod(1 + CPI_reference[Salgsaar > 2022 & Salgsaar <= aar] / 100)
+      }
+    }, numeric(1))
+  )
+
+homedata_tilfoejelser <- homedata_tilfoejelser %>%
+  left_join(inflation, by = "Salgsaar") %>%
+  mutate(
+    Real_Pris = Pris_Salg * 100 / CPI_indeks,
+    ln_Real_Pris = log10(Real_Pris)
+  ) %>%
+  left_join(rente_bank, by = "tidsperiode") %>%
+  left_join(rente_realkredit, by = "tidsperiode") %>%
+  mutate(
+    real_bankrente =
+      ((1 + bankrente / 100) / (1 + CPI_reference / 100) - 1) * 100,
+    real_realkreditrente =
+      ((1 + rente_realkredit / 100) / (1 + CPI_reference / 100) - 1) * 100
+  ) %>%
+  select(
+    -any_of(c(
+      "Pris_Salg", "CPI_reference", "CPI_indeks", "bankrente",
+      "rente_realkredit", "Real_Pris", "KvartalNummer", "tidsperiode"
+    ))
+  )
+
+names(homedata_tilfoejelser)
+```
+
+# 4. Rens boligdata og vælg analysevariable
+
+```{r}
+model_vars <- c(
+  "RegionNavn", "KommuneNavn", "Postnr", "EjdType",
+  "Areal_Bolig", "Areal_GarageCarport", "Areal_Grund", "Areal_Kaelder",
+  "Ejd_Altan", "Ejd_AntalPlan", "Ejd_AntalRum", "Ejd_AntalSoveVaerelser", "Ejd_AntalToiletter",
+  "Ejd_Energimaerke", "Ejd_Opfoerelsesaar", "Afstemningsomraade",
+  "Dist_skole", "Dist_raadhus",
+  "Sogn", "corona", "ln_Real_Pris",
+  "real_bankrente", "real_realkreditrente", "Alder"
+)
+
+manglende_kolonner <- setdiff(model_vars, names(homedata_tilfoejelser))
+if (length(manglende_kolonner) > 0) {
+  stop("Disse kolonner mangler: ", paste(manglende_kolonner, collapse = ", "))
+}
+
+homedata_clean <- homedata_tilfoejelser %>%
+  select(all_of(model_vars))
+```
+
+# 5. Konverter kategoriske variable og fjern sjældne kategorier
+
+Observationer, hvor mindst én kategorisk variabel tilhører en kategori med færre end fem observationer, fjernes.
+
+```{r}
+factor_vars <- c(
+  "Postnr", "RegionNavn", "KommuneNavn", "Sogn",
+  "Afstemningsomraade", "EjdType", "Ejd_Altan",
+  "Ejd_Energimaerke", "corona"
+)
+
+homedata_clean <- homedata_clean %>%
+  mutate(across(all_of(factor_vars), as.factor))
+
+model_data <- homedata_clean %>%
+  filter(
+    if_all(
+      all_of(factor_vars),
+      ~ !is.na(.x) & as.character(.x) %in%
+        names(which(table(.x) >= 5))
+    )
+  ) %>%
+  droplevels()
+
+cat("Observationer før filtrering:", nrow(homedata_clean), "\n")
+cat("Observationer efter filtrering:", nrow(model_data), "\n")
+```
+
+# 6. Undersøg manglende værdier
+
+```{r}
+na_data <- model_data %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "Variabel",
+    values_to = "Antal_NA"
+  ) %>%
+  mutate(
+    Andel_af_observationer = Antal_NA / nrow(model_data) * 100
+  )
+
+ggplot(na_data, aes(x = reorder(Variabel, Andel_af_observationer),
+                    y = Andel_af_observationer)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Missing Values Per Variable",
+    x = NULL,
+    y = "Percentage of observations with NA"
+  ) +
+  theme_minimal()
+```
+
+# 7. Sammenlign indledende modeller
+
+Modellerne estimeres på samme datasæt, så sammenligningen skyldes forskelligt antal observationer.
+
+```{r}
+
+# --------------------------------------------------
+# 1. DEFINER MODELLERNE
+# --------------------------------------------------
+
+model_alle_variable <- ln_Real_Pris ~
+  Postnr + RegionNavn + KommuneNavn + Sogn + Afstemningsomraade +
+  EjdType + Ejd_Altan + Ejd_Energimaerke + corona +
+  Areal_Bolig + Areal_Grund + Areal_GarageCarport + Areal_Kaelder +
+  Alder + Ejd_AntalPlan + Ejd_AntalRum + Ejd_AntalSoveVaerelser +
+  Ejd_AntalToiletter + Ejd_Opfoerelsesaar + Dist_skole + Dist_raadhus +
+  real_bankrente + real_realkreditrente
+
+model_uden_sovevaerelser <- update(
+  model_alle_variable, . ~ . - Ejd_AntalSoveVaerelser
+)
+
+model_uden_toiletter <- update(
+  model_alle_variable, . ~ . - Ejd_AntalToiletter
+)
+
+model_uden_begge <- update(
+  model_alle_variable,
+  . ~ . - Ejd_AntalSoveVaerelser - Ejd_AntalToiletter
+)
+
+
+# --------------------------------------------------
+# 2. KATEGORISKE VARIABLE OG MODELLER
+# --------------------------------------------------
+
+kategoriske_kolonner <- c(
+  "Postnr", "RegionNavn", "KommuneNavn", "Sogn",
+  "Afstemningsomraade", "EjdType", "Ejd_Altan",
+  "Ejd_Energimaerke", "corona"
+)
+
+modelformler <- list(
+  "Med begge" = model_alle_variable,
+  "Uden sovevaerelser" = model_uden_sovevaerelser,
+  "Uden toiletter" = model_uden_toiletter,
+  "Uden begge" = model_uden_begge
+)
+
+
+# --------------------------------------------------
+# 3. OPRET FIRE DATASÆT OG FJERN NA
+# --------------------------------------------------
+
+modeldata <- lapply(modelformler, function(formel) {
+
+  data <- model_data[, all.vars(formel), drop = FALSE]
+
+  data <- data[complete.cases(data), , drop = FALSE]
+
+  droplevels(data)
+})
+
+
+# --------------------------------------------------
+# 4. FJERN KATEGORISKE NIVEAUER MED UNDER 5 OBSERVATIONER
+# --------------------------------------------------
+
+modeldata <- lapply(modeldata, function(data) {
+
+  repeat {
+
+    antal_rækker <- nrow(data)
+
+    for (kolonne in intersect(kategoriske_kolonner, names(data))) {
+
+      frekvenser <- table(data[[kolonne]])
+
+      gyldige_niveauer <- names(frekvenser[frekvenser >= 5])
+
+      data <- data[
+        as.character(data[[kolonne]]) %in% gyldige_niveauer,
+        ,
+        drop = FALSE
+      ]
+    }
+
+    data <- droplevels(data)
+
+    if (nrow(data) == antal_rækker) break
+  }
+
+  data
+})
+
+
+# --------------------------------------------------
+# 5. OPDEL HVER MODEL I TRÆNING OG TEST
+# --------------------------------------------------
+
+set.seed(123)
+
+opdelinger <- lapply(modeldata, function(data) {
+
+  n <- nrow(data)
+
+  traen_idx <- sample(seq_len(n), floor(0.8 * n))
+
+  list(
+    traening = data[traen_idx, , drop = FALSE],
+    test = data[-traen_idx, , drop = FALSE]
+  )
+})
+
+
+# --------------------------------------------------
+# 6. GEM DE FIRE TRÆNINGS- OG TESTSÆT
+# --------------------------------------------------
+
+traeningsdata_med_begge <- opdelinger[["Med begge"]]$traening
+testdata_med_begge <- opdelinger[["Med begge"]]$test
+
+traeningsdata_uden_sovevaerelser <- opdelinger[["Uden sovevaerelser"]]$traening
+testdata_uden_sovevaerelser <- opdelinger[["Uden sovevaerelser"]]$test
+
+traeningsdata_uden_toiletter <- opdelinger[["Uden toiletter"]]$traening
+testdata_uden_toiletter <- opdelinger[["Uden toiletter"]]$test
+
+traeningsdata_uden_begge <- opdelinger[["Uden begge"]]$traening
+testdata_uden_begge <- opdelinger[["Uden begge"]]$test
+
+
+# --------------------------------------------------
+# 7. KONTROLLER KATEGORISKE NIVEAUER
+# --------------------------------------------------
+
+niveaukontrol <- do.call(rbind, lapply(names(opdelinger), function(navn) {
+
+  traen <- opdelinger[[navn]]$traening
+  test <- opdelinger[[navn]]$test
+
+  do.call(rbind, lapply(
+    intersect(kategoriske_kolonner, names(traen)),
+    function(kolonne) {
+
+      data.frame(
+        Model = navn,
+        Variabel = kolonne,
+        Manglende_niveauer = length(setdiff(
+          unique(as.character(test[[kolonne]])),
+          unique(as.character(traen[[kolonne]]))
+        ))
+      )
+    }
+  ))
+}))
+
+niveaukontrol
+
+
+# --------------------------------------------------
+# 8. OVERSIGT OVER ANTAL OBSERVATIONER
+# --------------------------------------------------
+
+opdelingsoversigt <- data.frame(
+  Model = names(opdelinger),
+  Observationer = sapply(modeldata, nrow),
+  Traening = sapply(opdelinger, function(x) nrow(x$traening)),
+  Test = sapply(opdelinger, function(x) nrow(x$test))
+)
+
+opdelingsoversigt
+
+# Skal være TRUE
+all(niveaukontrol$Manglende_niveauer == 0)
+
+```
+Finder ud af om forklaringsværdien af soveværelser og toilet er det værd ifht. antallet af NA
+
+```{r}
+
+# 1. Estimer de fire modeller
+
+modeller_indledende <- list(
+
+  "Med begge" = lm(
+    model_alle_variable,
+    data = traeningsdata_med_begge
+  ),
+
+  "Uden sovevaerelser" = lm(
+    model_uden_sovevaerelser,
+    data = traeningsdata_uden_sovevaerelser
+  ),
+
+  "Uden toiletter" = lm(
+    model_uden_toiletter,
+    data = traeningsdata_uden_toiletter
+  ),
+
+  "Uden begge" = lm(
+    model_uden_begge,
+    data = traeningsdata_uden_begge
+  )
+)
+
+
+# 2. Tilknyt testsættene
+
+testdatasæt <- list(
+  "Med begge" = testdata_med_begge,
+  "Uden sovevaerelser" = testdata_uden_sovevaerelser,
+  "Uden toiletter" = testdata_uden_toiletter,
+  "Uden begge" = testdata_uden_begge
+)
+
+
+# 3. Beregn modelresultater
+
+modeloversigt <- tibble(
+
+  Model = names(modeller_indledende),
+
+  N_traen = vapply(modeller_indledende, nobs, numeric(1)),
+
+  N_test = vapply(testdatasæt, nrow, numeric(1)),
+
+  R2 = vapply(
+    modeller_indledende,
+    function(m) summary(m)$r.squared,
+    numeric(1)
+  ),
+
+  Justeret_R2 = vapply(
+    modeller_indledende,
+    function(m) summary(m)$adj.r.squared,
+    numeric(1)
+  ),
+
+  AIC = vapply(modeller_indledende, AIC, numeric(1)),
+
+  BIC = vapply(modeller_indledende, BIC, numeric(1)),
+
+  RMSE_traening = vapply(
+    modeller_indledende,
+    function(m) sqrt(mean(residuals(m)^2)),
+    numeric(1)
+  ),
+
+  RMSE_test = vapply(
+    names(modeller_indledende),
+    function(navn) {
+
+      m <- modeller_indledende[[navn]]
+      test <- testdatasæt[[navn]]
+
+      pred <- predict(m, newdata = test)
+
+      sqrt(mean((test$ln_Real_Pris - pred)^2))
+    },
+    numeric(1)
+  )
+)
+
+
+# 4. Vis resultaterne
+
+modeloversigt
+
+```
+MAE udregning
+```{r}
+# Beregn MAE på testsættene for de fire modeller
+
+MAE_test <- vapply(
+  names(modeller_indledende),
+  function(navn) {
+
+    model <- modeller_indledende[[navn]]
+    test <- testdatasæt[[navn]]
+
+    pred <- predict(model, newdata = test)
+
+    mean(abs(test$ln_Real_Pris - pred))
+  },
+  numeric(1)
+)
+
+# Saml MAE med de øvrige modelresultater
+
+modeloversigt$MAE_test <- MAE_test
+
+# Vis resultaterne
+modeloversigt
+```
+
+
+## 7.1 Modeldiagnostik for den indledende model
+
+```{r}
+# Hent den estimerede model
+model_uden_sovevaerelser_estimeret <-
+  modeller_indledende[["Uden sovevaerelser"]]
+
+
+# ANOVA
+anova(model_uden_sovevaerelser_estimeret)
+
+
+# Undersøg perfekt multikollinearitet
+alias(model_uden_sovevaerelser_estimeret)$Complete
+```
+
+# 8. Sammenlign geografiske variable
+
+Hver model indeholder én geografisk variabel ad gangen. De øvrige geografiske variable udelades. Sjældne geografiske kategorier med færre end fem observationer fjernes.
+
+```{r}
+geo_vars <- c(
+  "RegionNavn", "KommuneNavn", "Postnr", "Sogn",
+  "Afstemningsomraade"
+)
+
+geo_datasets <- list()
+train_datasets <- list()
+test_datasets <- list()
+geo_models <- list()
+geo_predictions <- list()
+
+geo_diagnostik <- vector("list", length(geo_vars))
+names(geo_diagnostik) <- geo_vars
+
+for (geo in geo_vars) {
+
+  andre_geo <- setdiff(geo_vars, geo)
+
+  dat <- traeningsdata_uden_sovevaerelser %>%
+    select(-all_of(andre_geo)) %>%
+    drop_na()
+
+  n_start <- nrow(dat)
+
+  gyldige_niveauer <- names(which(table(dat[[geo]]) >= 5))
+
+  dat <- dat %>%
+    filter(as.character(.data[[geo]]) %in% gyldige_niveauer) %>%
+    droplevels()
+
+  geo_datasets[[geo]] <- dat
+
+  geo_diagnostik[[geo]] <- tibble(
+    Geografisk_variabel = geo,
+    Observationer_efter_NA = n_start,
+    Observationer_efter_minimum = nrow(dat),
+    Antal_geografiske_omraader = nlevels(dat[[geo]])
+  )
+}
+
+bind_rows(geo_diagnostik)
+```
+
+## 8.1 Opdeling og estimering
+
+Opdelingen sikrer, at hvert faktorniveau forekommer i træningsdata. Træningsandelen kan derfor blive lidt større end 80 %, hvis der er mange kategorier.
+
+```{r}
+# --------------------------------------------------
+# GEOGRAFISKE VARIABLER
+# --------------------------------------------------
+
+geo_vars <- c(
+  "RegionNavn", "KommuneNavn", "Postnr", "Sogn",
+  "Afstemningsomraade"
+)
+
+
+# --------------------------------------------------
+# INITIALISERING
+# --------------------------------------------------
+
+geo_datasets <- list()
+train_datasets <- list()
+test_datasets <- list()
+geo_models <- list()
+geo_predictions <- list()
+
+geo_diagnostik <- vector("list", length(geo_vars))
+names(geo_diagnostik) <- geo_vars
+
+
+# --------------------------------------------------
+# OPRET DE FEM GEOGRAFISKE DATASETS
+# --------------------------------------------------
+
+for (geo in geo_vars) {
+
+  andre_geo <- setdiff(geo_vars, geo)
+
+  # Behold kun den aktuelle geografiske variabel
+  dat <- traeningsdata_uden_sovevaerelser %>%
+    select(-all_of(andre_geo)) %>%
+    drop_na()
+
+  n_start <- nrow(dat)
+
+  # Behold geografiske niveauer med mindst 5 observationer
+  gyldige_niveauer <- names(which(table(dat[[geo]]) >= 5))
+
+  dat <- dat %>%
+    filter(as.character(.data[[geo]]) %in% gyldige_niveauer) %>%
+    droplevels()
+
+  # Gem datasættet
+  geo_datasets[[geo]] <- dat
+
+  # Gem diagnostik
+  geo_diagnostik[[geo]] <- tibble(
+    Geografisk_variabel = geo,
+    Observationer_efter_NA = n_start,
+    Observationer_efter_minimum = nrow(dat),
+    Antal_geografiske_omraader = nlevels(dat[[geo]])
+  )
+}
+
+# Vis diagnostik
+geo_diagnostik_tabel <- bind_rows(geo_diagnostik)
+
+geo_diagnostik_tabel
+
+
+# --------------------------------------------------
+# OPDEL HVERT DATASET I 80 % TRÆNING OG 20 % TEST
+# --------------------------------------------------
+
+set.seed(123)
+
+for (geo in geo_vars) {
+
+  dat <- geo_datasets[[geo]]
+
+  n <- nrow(dat)
+
+  # Tilfældig opdeling af det enkelte datasæt
+  train_idx <- sample(
+    seq_len(n),
+    size = floor(0.8 * n)
+  )
+
+  test_idx <- setdiff(seq_len(n), train_idx)
+
+  # Gem trænings- og testdata
+  train_datasets[[geo]] <- dat[train_idx, , drop = FALSE]
+  test_datasets[[geo]] <- dat[test_idx, , drop = FALSE]
+}
+
+
+# --------------------------------------------------
+# OVERSIGT OVER DATAOPDELINGEN
+# --------------------------------------------------
+
+geo_opdelingsoversigt <- tibble(
+  Geografisk_variabel = geo_vars,
+  Observationer = sapply(geo_datasets, nrow),
+  Traening = sapply(train_datasets, nrow),
+  Test = sapply(test_datasets, nrow)
+)
+
+geo_opdelingsoversigt
+
+
+# --------------------------------------------------
+# KONTROL AF FAKTORKATEGORIER
+# --------------------------------------------------
+
+geo_faktor_kontrol <- lapply(geo_vars, function(geo) {
+
+  dat_train <- train_datasets[[geo]]
+  dat_test <- test_datasets[[geo]]
+
+  faktorer <- names(dat_train)[
+    vapply(dat_train, is.factor, logical(1))
+  ]
+
+  kontrol <- sapply(faktorer, function(v) {
+    all(levels(dat_test[[v]]) %in% levels(dat_train[[v]]))
+  })
+
+  tibble(
+    Geografisk_variabel = geo,
+    Alle_faktorniveauer_i_traening = all(kontrol)
+  )
+})
+
+geo_faktor_kontrol <- bind_rows(geo_faktor_kontrol)
+
+geo_faktor_kontrol
+```
+
+selve model
+
+```{r}
+
+# --------------------------------------------------
+# 1. INITIALISER MODELLER OG RESULTATER
+# --------------------------------------------------
+
+geo_models <- list()
+geo_predictions <- list()
+
+geo_results <- vector("list", length(geo_vars))
+names(geo_results) <- geo_vars
+
+
+# --------------------------------------------------
+# 2. TRÆN OG EVALUER MODELLER
+# --------------------------------------------------
+
+for (geo in geo_vars) {
+
+  train <- train_datasets[[geo]]
+  test <- test_datasets[[geo]]
+
+  # Find faktorer i træningsdata
+  faktorer <- names(train)[
+    vapply(train, is.factor, logical(1))
+  ]
+
+  # Fjern faktorer med kun ét niveau
+  enkelt_niveau <- faktorer[
+    vapply(train[faktorer], nlevels, integer(1)) < 2
+  ]
+
+  # Den geografiske variabel skal kunne estimeres
+  if (geo %in% enkelt_niveau) {
+    warning("Kun ét niveau i træningsdata for ", geo)
+    next
+  }
+
+  # Definer prædiktorer
+  prædiktorer <- setdiff(
+    model_vars,
+    c("ln_Real_Pris", enkelt_niveau)
+  )
+
+  # Kontroller at variablerne findes
+  prædiktorer <- intersect(prædiktorer, names(train))
+
+  model_formel <- reformulate(
+    prædiktorer,
+    response = "ln_Real_Pris"
+  )
+
+  # Estimer modellen
+  model <- lm(model_formel, data = train)
+
+  # Synkroniser faktorniveauer med træningsdata
+  for (v in intersect(faktorer, names(test))) {
+    test[[v]] <- factor(
+      as.character(test[[v]]),
+      levels = levels(train[[v]])
+    )
+  }
+
+  # Forudsig på testdata
+  pred <- predict(model, newdata = test)
+
+  gyldig <- is.finite(pred) &
+    is.finite(test$ln_Real_Pris)
+
+  if (!any(gyldig)) {
+    warning("Ingen gyldige forudsigelser for ", geo)
+    next
+  }
+
+  faktisk <- test$ln_Real_Pris[gyldig]
+  forudsagt <- pred[gyldig]
+
+  # Beregn præstationsmål
+  rmse_test <- sqrt(mean((faktisk - forudsagt)^2))
+  mae_test <- mean(abs(faktisk - forudsagt))
+
+  r2_test <- 1 -
+    sum((faktisk - forudsagt)^2) /
+    sum((faktisk - mean(faktisk))^2)
+
+  # Gem model
+  geo_models[[geo]] <- model
+
+  # Gem forudsigelser
+  geo_predictions[[geo]] <- tibble(
+    Faktisk_ln = faktisk,
+    Forudsagt_ln = forudsagt
+  )
+
+  # Gem resultater
+  geo_results[[geo]] <- tibble(
+    Geografisk_variabel = geo,
+    N = nrow(train) + nrow(test),
+    Antal_traening = nrow(train),
+    Antal_test = nrow(test),
+    Antal_gyldige_test = sum(gyldig),
+    R2_traening = summary(model)$r.squared,
+    Justeret_R2_traening = summary(model)$adj.r.squared,
+    R2_test = r2_test,
+    RMSE_test = rmse_test,
+    MAE_test = mae_test
+  )
+}
+
+
+# --------------------------------------------------
+# 3. SAMLET RESULTATTABEL
+# --------------------------------------------------
+
+geo_results_tabel <- bind_rows(geo_results) %>%
+  arrange(RMSE_test)
+
+geo_results_tabel
+
+
+# --------------------------------------------------
+# 4. IDENTIFICER BEDSTE MODEL
+# --------------------------------------------------
+
+bedste_model_resultat <- geo_results_tabel %>%
+  slice_min(
+    order_by = RMSE_test,
+    n = 1,
+    with_ties = TRUE
+  )
+
+bedste_model_resultat
+
+bedste_geo <- bedste_model_resultat$Geografisk_variabel[1]
+
+bedste_geo_model <- geo_models[[bedste_geo]]
+
+cat(
+  "\nBedste geografiske model:", bedste_geo,
+  "\nRMSE test:", round(bedste_model_resultat$RMSE_test[1], 4),
+  "\nMAE test:", round(bedste_model_resultat$MAE_test[1], 4),
+  "\n"
+)
+
+```
+
+
+
+# 9. Afstemningsområde kolinearitet
+
+Fra dette punkt anvendes afstemningsområde som geografisk variabel. Alle øvrige geografiske variable udelades.
+
+#9.1
+Lav model afstemningsområde igen åbenbart
+
+```{r}
+afstemningsområde_træning <- train_datasets[["Afstemningsomraade"]]
+afstemningsområde_test <- test_datasets[["Afstemningsomraade"]]
+data_afstemningsområde <- geo_datasets[["Afstemningsomraade"]]
+
+model_afstemningsomraade <- lm(
+  ln_Real_Pris ~
+    Afstemningsomraade +
+    EjdType +
+    Ejd_Altan +
+    Ejd_Energimaerke +
+    corona +
+    Areal_Bolig +
+    Areal_Grund +
+    Areal_GarageCarport +
+    Areal_Kaelder +
+    Alder +
+    Ejd_AntalPlan +
+    Ejd_AntalRum +
+    Ejd_AntalToiletter +
+    Ejd_Opfoerelsesaar +
+    Dist_skole +
+    Dist_raadhus +
+    real_bankrente +
+    real_realkreditrente,
+  data = afstemningsområde_træning
+)
+
+summary(model_afstemningsomraade)
+```
+
+
+```{r}
+car::vif(model_afstemningsomraade)
+```
+uden afstemingsområde vif
+
+```{r}
+model_uden_geo <- update(
+  model_afstemningsomraade,
+  . ~ . - Afstemningsomraade
+)
+
+car::vif(model_uden_geo)
+```
+
+
+
+# 10. Kolinearitet
+
+## 10.1 Korrelationsmatrix
+
+Korrelationsmatricen omfatter numeriske variable. Den viser parvise lineære sammenhænge og er ikke i sig selv en fuldstændig test for multikollinearitet.
+
+```{r}
+# --------------------------------------------------
+# KORRELATIONSMATRIX FOR NUMERISKE VARIABLE
+# AFSTEMNINGSOMRAADE
+# --------------------------------------------------
+
+numeric_data <- geo_datasets[["Afstemningsomraade"]] %>%
+  select(where(function(x) {
+    is.numeric(x) &&
+      is.finite(sd(x, na.rm = TRUE)) &&
+      sd(x, na.rm = TRUE) > 0
+  }))
+
+
+# --------------------------------------------------
+# BEREGN PEARSON-KORRELATIONER
+# --------------------------------------------------
+
+cor_matrix <- cor(
+  numeric_data,
+  method = "pearson",
+  use = "pairwise.complete.obs"
+)
+
+
+# --------------------------------------------------
+# FJERN EVENTUELLE VARIABLE UDEN GYLDIGE KORRELATIONER
+# --------------------------------------------------
+
+gyldige_korrelationer <- apply(
+  cor_matrix,
+  1,
+  function(x) all(is.finite(x))
+)
+
+cor_matrix <- cor_matrix[
+  gyldige_korrelationer,
+  gyldige_korrelationer,
+  drop = FALSE
+]
+
+
+# --------------------------------------------------
+# KLUSTERING AF VARIABLENE
+# --------------------------------------------------
+
+hc <- hclust(
+  as.dist(1 - cor_matrix),
+  method = "complete"
+)
+
+var_order <- hc$labels[hc$order]
+
+
+# --------------------------------------------------
+# OMFORMATER DATA TIL PLOTTET
+# --------------------------------------------------
+
+cor_long <- as.data.frame(cor_matrix) %>%
+  rownames_to_column("Var1") %>%
+  pivot_longer(
+    -Var1,
+    names_to = "Var2",
+    values_to = "value"
+  ) %>%
+  mutate(
+    Var1 = factor(Var1, levels = var_order),
+    Var2 = factor(Var2, levels = var_order)
+  )
+
+
+# --------------------------------------------------
+# VIS KORRELATIONSMATRIX
+# --------------------------------------------------
+
+ggplot(cor_long, aes(Var1, Var2, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(
+    aes(label = sprintf("%.2f", value)),
+    size = 2
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  labs(
+    title = "Pearson correlation heatmap",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 8
+    ),
+    axis.text.y = element_text(size = 8),
+    panel.grid = element_blank()
+  ) +
+  coord_fixed()
+```
+
+## 10.2 Rang og VIF
+
+```{r}
+X <- model.matrix(model_afstemningsomraade)
+
+cat("Antal modelparametre:", ncol(X), "\n")
+cat("Matrixens rang:", qr(X)$rank, "\n")
+cat("Lineært afhængige parametre:", ncol(X) - qr(X)$rank, "\n")
+cat("NA-koefficienter:", sum(is.na(coef(model_afstemningsomraade))), "\n")
+
+# VIF beregnes uden den geografiske faktor, da den kan have mange niveauer.
+model_vif <- update(model_afstemningsomraade, . ~ . - Afstemningsomraade)
+car::vif(model_vif)
+```
+
+## 10.3 Sammenlign modeller med og uden renter
+
+```{r}
+model_uden_bankrente <- update(
+  model_afstemningsomraade, . ~ . - real_bankrente
+)
+
+model_uden_realkreditrente <- update(
+  model_afstemningsomraade, . ~ . - real_realkreditrente
+)
+
+rente_modeller <- list(
+  Begge_renter = model_afstemningsomraade,
+  Uden_bankrente = model_uden_bankrente,
+  Uden_realkreditrente = model_uden_realkreditrente
+)
+
+# Brug samme testdatasæt til alle tre modeller.
+rente_sammenligning <- bind_rows(lapply(names(rente_modeller), function(navn) {
+  m <- rente_modeller[[navn]]
+
+  p <- predict(m, newdata = afstemningsområde_test)
+
+  ok <- is.finite(p) &
+    is.finite(afstemningsområde_test$ln_Real_Pris)
+
+  fejl <- afstemningsområde_test$ln_Real_Pris[ok] - p[ok]
+
+  tibble(
+    Model = navn,
+    N_traening = nobs(m),
+    N_test = length(fejl),
+    R2 = summary(m)$r.squared,
+    Justeret_R2 = summary(m)$adj.r.squared,
+    RMSE = sqrt(mean(fejl^2)),
+    MAE = mean(abs(fejl)),
+    AIC = AIC(m)
+  )
+}))
+
+rente_sammenligning
+```
+
+## 10.4 F-test for enkeltvariable
+
+```{r}
+drop1(model_afstemningsomraade, test = "F")
+```
+
+# 11. Endelig model
+
+Model før trans
+
+```{r}
+før_trans_formel <- ln_Real_Pris ~
+  Afstemningsomraade + EjdType + Ejd_Energimaerke +
+  corona +
+  Areal_Bolig + Areal_Grund + Areal_GarageCarport + Areal_Kaelder +
+  Alder + Ejd_AntalRum + Ejd_AntalToiletter + Ejd_Opfoerelsesaar +
+  Dist_raadhus + real_bankrente + real_realkreditrente
+
+før_trans <- lm(
+  før_trans_formel,
+  data = afstemningsområde_træning
+)
+
+summary(før_trans)
+
+pred_før_trans <- predict(
+  før_trans,
+  newdata = afstemningsområde_test
+)
+
+ok_før_trans <- is.finite(pred_før_trans) &
+  is.finite(afstemningsområde_test$ln_Real_Pris)
+
+faktisk_før_trans <- afstemningsområde_test$ln_Real_Pris[ok_før_trans]
+forudsagt_før_trans <- pred_før_trans[ok_før_trans]
+
+cat("Træningsobservationer:", nobs(før_trans), "\n")
+cat("Testobservationer:", length(faktisk_før_trans), "\n")
+cat("RMSE:", sqrt(mean((faktisk_før_trans - forudsagt_før_trans)^2)), "\n")
+cat("MAE:", mean(abs(faktisk_før_trans - forudsagt_før_trans)), "\n")
+```
+
+# 12. Residualdiagnostik
+
+## 12.1 Residualer mod fitted values
+
+```{r}
+df_resid <- tibble(
+  fitted = fitted(før_trans),
+  residuals = resid(før_trans)
+)
+
+ggplot(df_resid, aes(fitted, residuals)) +
+  geom_point(size = 1.2, alpha = 0.65) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "blue") +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  labs(x = "Fitted values", y = "Residualer") +
+  theme_bw()
+```
+
+## 12.2 Scale-Location
+
+```{r}
+df_scale <- tibble(
+  fitted = fitted(før_trans),
+  sqrt_std_resid = sqrt(abs(rstandard(før_trans)))
+)
+
+ggplot(df_scale, aes(fitted, sqrt_std_resid)) +
+  geom_point(size = 1.2, alpha = 0.65) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  labs(
+    title = "Scale-Location",
+    x = "Fitted values",
+    y = expression(sqrt("|Standardiserede residualer|"))
+  ) +
+  theme_bw()
+```
+
+## 12.3 Normalfordeling af residualer
+
+```{r}
+res <- resid(før_trans)
+df_res <- tibble(residuals = res)
+
+# Normal Q-Q plot
+ggplot(df_res, aes(sample = residuals)) +
+  stat_qq(size = 1.1, alpha = 0.8) +
+  stat_qq_line(color = "grey45") +
+  labs(
+    title = "Normal Q-Q Plot",
+    x = "Theoretical Quantiles",
+    y = "Observed Quantiles"
+  ) +
+  theme_bw()
+
+
+# Histogram of residuals
+ggplot(df_res, aes(x = residuals)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 30,
+    fill = "grey70",
+    color = "white"
+  ) +
+  stat_function(
+    fun = dnorm,
+    args = list(mean = mean(res), sd = sd(res)),
+    color = "red"
+  ) +
+  labs(
+    title = "Distribution of Residuals",
+    x = "Residuals",
+    y = "Density"
+  ) +
+  theme_bw()
+```
+
+## 12.4 Leverage og Cook's distance
+
+```{r}
+diagnostik <- tibble(
+  observation = seq_along(cooks.distance(før_trans)),
+  leverage = hatvalues(før_trans),
+  standardiseret_residual = rstandard(før_trans),
+  cooks_distance = cooks.distance(før_trans)
+)
+
+p_parametre <- length(coef(før_trans))
+cook_grænse <- 4 / nobs(før_trans)
+
+# Five Largest Cook's Distance Values
+top5_cook <- diagnostik %>%
+  slice_max(cooks_distance, n = 5, with_ties = FALSE)
+
+# Konturlinjer for Cook's distance = 0.5 i Residuals vs Leverage
+lev_sekvens <- seq(max(min(diagnostik$leverage), 1e-4), max(diagnostik$leverage) * 1.15, length.out = 300)
+cook_kontur <- tibble(
+  leverage = lev_sekvens,
+  ovre = sqrt(0.5 * p_parametre * (1 - lev_sekvens) / lev_sekvens),
+  nedre = -sqrt(0.5 * p_parametre * (1 - lev_sekvens) / lev_sekvens)
+)
+
+# Residuals vs Leverage
+ggplot(diagnostik, aes(leverage, standardiseret_residual)) +
+  geom_point(alpha = 0.65, size = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(
+    method = "loess",
+    se = FALSE,
+    color = "red",
+    linewidth = 0.9,
+    na.rm = TRUE
+  ) +
+  geom_line(
+    data = cook_kontur,
+    aes(x = leverage, y = ovre),
+    color = "red",
+    linetype = "dashed",
+    linewidth = 0.6,
+    na.rm = TRUE
+  ) +
+  geom_line(
+    data = cook_kontur,
+    aes(x = leverage, y = nedre),
+    color = "red",
+    linetype = "dashed",
+    linewidth = 0.6,
+    na.rm = TRUE
+  ) +
+  annotate(
+    "text",
+    x = max(lev_sekvens) * 0.92,
+    y = max(diagnostik$standardiseret_residual) * 0.85,
+    label = "0.5",
+    color = "red",
+    size = 3.5
+  ) +
+  annotate(
+    "text",
+    x = max(lev_sekvens) * 0.92,
+    y = min(diagnostik$standardiseret_residual) * 0.85,
+    label = "0.5",
+    color = "red",
+    size = 3.5
+  ) +
+  annotate(
+    "text",
+    x = mean(range(diagnostik$leverage)),
+    y = min(diagnostik$standardiseret_residual) * 0.95,
+    label = "--- Cook's distance",
+    color = "red",
+    size = 3
+  ) +
+  coord_cartesian(ylim = range(diagnostik$standardiseret_residual) * 1.08) +
+  labs(
+    title = "Residuals vs Leverage",
+    x = "Leverage",
+    y = "Standardized residuals"
+  ) +
+  theme_gray()
+
+# Cook's distance
+ggplot(diagnostik, aes(observation, cooks_distance)) +
+  geom_segment(aes(xend = observation, y = 0, yend = cooks_distance), linewidth = 0.4) +
+  geom_point(size = 1.1) +
+  geom_hline(yintercept = cook_grænse, color = "red", linetype = "dashed") +
+  geom_text(
+    data = top5_cook,
+    aes(label = observation),
+    vjust = -0.6,
+    size = 3.2
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  labs(
+    x = "Obs. number",
+    y = "Cook's distance"
+  ) +
+  theme_classic()
+
+top5_cook
+```
+
+Observationer med høj Cook's distance skal undersøges fagligt. De fjernes ikke automatisk; en høj værdi er et diagnostisk signal og ikke i sig selv dokumentation for en fejlregistrering.
+
+```{r}
+top5_data <- model.frame(før_trans)[top5_cook$observation, , drop = FALSE]
+
+top5_tabel <- data.frame(
+  Variable = names(top5_data),
+  t(top5_data),
+  check.names = FALSE
+)
+
+names(top5_tabel) <- c(
+  "Variable",
+  paste0("Observation ", top5_cook$observation)
+)
+
+top5_tabel
+```
+
+fjern underlige cooks distance
+```{r}
+afstemningsområde_træning <- afstemningsområde_træning[-c(37682, 14339), ]
+
+data_afstemningsomraade <- data_afstemningsområde[-c(37682, 14339), ]
+```
+
+Lav ny model med opdateret data, sammenlign med gammel
+```{r}
+# Estimate new model using updated training data
+model_ny <- lm(
+  før_trans_formel,
+  data = afstemningsområde_træning
+)
+
+# Compare old and new models
+model_sammenligning <- data.frame(
+  Model = c("Old model", "New model"),
+  R2 = c(
+    summary(før_trans)$r.squared,
+    summary(model_ny)$r.squared
+  ),
+  Adj_R2 = c(
+    summary(før_trans)$adj.r.squared,
+    summary(model_ny)$adj.r.squared
+  ),
+  RMSE = c(
+    sqrt(mean(resid(før_trans)^2)),
+    sqrt(mean(resid(model_ny)^2))
+  ),
+  MAE = c(
+    mean(abs(resid(før_trans))),
+    mean(abs(resid(model_ny)))
+  )
+)
+
+model_sammenligning
+```
+
+# 13. Undersøg funktionel form for numeriske variable
+
+Component-plus-residual plots bruges til at undersøge, om lineære sammenhænge virker rimelige.
+
+```{r}
+num_vars <- c(
+  "Areal_Bolig", "Areal_Grund", "Areal_GarageCarport", "Areal_Kaelder",
+  "Alder", "Ejd_AntalRum", "Ejd_AntalToiletter", "Ejd_Opfoerelsesaar",
+  "Dist_skole", "Dist_raadhus", "real_bankrente", "real_realkreditrente"
+)
+
+term_pred <- predict(model_ny, type = "terms")
+res_model <- residuals(model_ny)
+train_model <- model.frame(model_ny)
+
+plot_vars <- intersect(num_vars, colnames(term_pred))
+
+plots <- lapply(plot_vars, function(v) {
+  plot_data <- tibble(
+    x = train_model[[v]],
+    component_residual = term_pred[, v] + res_model
+  )
+
+  ggplot(plot_data, aes(x, component_residual)) +
+    geom_point(alpha = 0.5, size = 1) +
+    geom_smooth(method = "lm", se = FALSE, linetype = "dashed") +
+    geom_smooth(method = "loess", se = FALSE, color = "magenta") +
+    labs(
+      title = v,
+      x = v,
+      y = "Component + residual"
+    ) +
+    theme_bw()
+})
+
+names(plots) <- plot_vars
+
+for (p in plots) {
+  print(p)
+}
+```
+
+# 14. Logtransformation af arealvariable og ny model
+
+Transformationen foretages før opdeling i trænings- og testdata, og observationer med værdier, der ikke kan logtransformeres, fjernes før opdelingen.
+
+```{r}
+# Define variables to log-transform
+log_vars <- c(
+  "Areal_Bolig",
+  "Areal_Grund",
+  "Areal_GarageCarport",
+  "Areal_Kaelder",
+  "Ejd_AntalRum"
+)
+
+
+# Transform data
+data_afstemningsområde_log <- data_afstemningsområde %>%
+  mutate(
+    across(
+      all_of(log_vars),
+      ~ log10(.x + 1)
+    )
+  ) %>%
+  drop_na(all_of(c(
+    "ln_Real_Pris",
+    "Afstemningsomraade",
+    "EjdType",
+    "Ejd_Energimaerke",
+    "corona",
+    log_vars,
+    "Alder",
+    "Ejd_AntalToiletter",
+    "Ejd_Opfoerelsesaar",
+    "Dist_skole",
+    "Dist_raadhus",
+    "real_bankrente",
+    "real_realkreditrente"
+  ))) %>%
+  droplevels()
+
+
+# Define model formula
+endelig_formel <- ln_Real_Pris ~
+  Afstemningsomraade + EjdType + Ejd_Energimaerke +
+  corona +
+  Areal_Bolig + Areal_Grund +
+  Areal_GarageCarport + Areal_Kaelder +
+  Ejd_AntalRum +
+  poly(Alder, 2) +
+  Ejd_AntalToiletter +
+  poly(Ejd_Opfoerelsesaar, 2) +
+  Dist_skole + Dist_raadhus +
+  real_bankrente + real_realkreditrente
+
+
+# Split data into training and test sets
+set.seed(123)
+
+train_index_log <- sample(
+  seq_len(nrow(data_afstemningsområde_log)),
+  size = floor(0.8 * nrow(data_afstemningsområde_log))
+)
+
+train_log <- droplevels(
+  data_afstemningsområde_log[train_index_log, , drop = FALSE]
+)
+
+test_log <- data_afstemningsområde_log[
+  -train_index_log, ,
+  drop = FALSE
+]
+
+
+# Match factor levels between training and test data
+factor_vars <- names(train_log)[
+  vapply(train_log, is.factor, logical(1))
+]
+
+for (v in factor_vars) {
+  test_log[[v]] <- factor(
+    as.character(test_log[[v]]),
+    levels = levels(train_log[[v]])
+  )
+}
+
+
+# Estimate model
+model_trans <- lm(
+  endelig_formel,
+  data = train_log
+)
+
+
+# Predict on test data
+pred_trans <- predict(
+  model_trans,
+  newdata = test_log
+)
+
+
+# Remove observations with missing or non-finite predictions
+ok_trans <- is.finite(pred_trans) &
+  is.finite(test_log$ln_Real_Pris)
+
+faktisk_trans <- test_log$ln_Real_Pris[ok_trans]
+forudsagt_trans <- pred_trans[ok_trans]
+
+
+# Model summary
+summary(model_trans)
+
+
+# Model evaluation
+cat("Training observations:", nobs(model_trans), "\n")
+cat("Test observations:", length(faktisk_trans), "\n")
+cat("RMSE:", sqrt(mean((faktisk_trans - forudsagt_trans)^2)), "\n")
+cat("MAE:", mean(abs(faktisk_trans - forudsagt_trans)), "\n")
+```
+
+## 14.1 Component-plus-residual plots efter transformation
+
+```{r}
+term_pred_trans <- predict(model_trans, type = "terms")
+res_trans <- residuals(model_trans)
+model_frame_trans <- model.frame(model_trans)
+
+plot_vars_trans <- intersect(num_vars, colnames(term_pred_trans))
+
+plots_trans <- lapply(plot_vars_trans, function(v) {
+  plot_data <- tibble(
+    x = model_frame_trans[[v]],
+    component_residual = term_pred_trans[, v] + res_trans
+  )
+
+  ggplot(plot_data, aes(x, component_residual)) +
+    geom_point(alpha = 0.5, size = 1) +
+   geom_smooth(
+  method = "lm",
+  se = FALSE,
+  linetype = "dashed"
+) +
+geom_smooth(
+  method = "loess",
+  se = FALSE,
+  color = "magenta"
+) +
+    labs(
+      title = v,
+      x = v,
+      y = "Component + residual"
+    ) +
+    theme_bw()
+})
+
+names(plots_trans) <- plot_vars_trans
+
+for (p in plots_trans) {
+  print(p)
+}
+```
+
+##14.2 Sammenlign
+
+```{r}
+# Estimate new model using updated training data
+# Compare old and new models
+model_sammenligning <- data.frame(
+  Model = c("Old model", "New model"),
+  R2 = c(
+    summary(før_trans)$r.squared,
+    summary(model_trans)$r.squared
+  ),
+  Adj_R2 = c(
+    summary(før_trans)$adj.r.squared,
+    summary(model_trans)$adj.r.squared
+  ),
+  RMSE = c(
+    sqrt(mean(resid(før_trans)^2)),
+    sqrt(mean((faktisk_trans - forudsagt_trans)^2))
+  ),
+  MAE = c(
+    mean(abs(resid(før_trans))),
+    mean(abs(faktisk_trans - forudsagt_trans))
+  )
+)
+
+model_sammenligning[-1] <- round(
+  model_sammenligning[-1], 4
+)
+
+model_sammenligning
+```
+
+##15 Færdige model
+
+Kør 1-5 først
+
+```{r}
+
+# Select significant explanatory variables and response variable
+data_matrice_færdig <- homedata_clean %>%
+  dplyr::select(
+    ln_Real_Pris,
+    Afstemningsomraade,
+    EjdType,
+    Ejd_Energimaerke,
+    corona,
+    Areal_Bolig,
+    Areal_Grund,
+    Areal_GarageCarport,
+    Areal_Kaelder,
+    Alder,
+    Ejd_AntalRum,
+    Ejd_AntalToiletter,
+    Ejd_Opfoerelsesaar,
+    Dist_raadhus,
+    real_bankrente,
+    real_realkreditrente
+  )
+
+
+# Variables to be log-transformed
+log_vars <- c(
+  "Areal_Bolig",
+  "Areal_Grund",
+  "Areal_GarageCarport",
+  "Areal_Kaelder",
+  "Ejd_AntalRum"
+)
+
+
+# Transform data and remove missing observations
+data_matrice_færdig_log <- data_matrice_færdig %>%
+  mutate(
+    across(
+      all_of(log_vars),
+      ~ log10(.x + 1)
+    )
+  ) %>%
+  drop_na() %>%
+  droplevels()
+
+
+# Define final model formula
+endelig_model <- ln_Real_Pris ~
+  Afstemningsomraade + EjdType + Ejd_Energimaerke +
+  corona +
+  Areal_Bolig + Areal_Grund +
+  Areal_GarageCarport + Areal_Kaelder +
+  Ejd_AntalRum +
+  poly(Alder, 2) +
+  Ejd_AntalToiletter +
+  poly(Ejd_Opfoerelsesaar, 2) +
+  Dist_raadhus +
+  real_bankrente + real_realkreditrente
+
+# Remove categorical levels with fewer than 5 observations
+factor_vars <- names(data_matrice_færdig_log)[
+  vapply(data_matrice_færdig_log, is.factor, logical(1))
+]
+
+for (v in factor_vars) {
+  level_counts <- table(data_matrice_færdig_log[[v]])
+
+  valid_levels <- names(level_counts[level_counts >= 5])
+
+  data_matrice_færdig_log <- data_matrice_færdig_log %>%
+    filter(.data[[v]] %in% valid_levels) %>%
+    droplevels()
+}
+
+# Split data into training and test sets
+set.seed(1234)
+
+train_index_log <- sample(
+  seq_len(nrow(data_matrice_færdig_log)),
+  size = floor(0.8 * nrow(data_matrice_færdig_log))
+)
+
+train_log <- droplevels(
+  data_matrice_færdig_log[train_index_log, , drop = FALSE]
+)
+
+test_log <- data_matrice_færdig_log[
+  -train_index_log, ,
+  drop = FALSE
+]
+
+
+# Match factor levels between training and test data
+factor_vars <- names(train_log)[
+  vapply(train_log, is.factor, logical(1))
+]
+
+for (v in factor_vars) {
+  test_log[[v]] <- factor(
+    as.character(test_log[[v]]),
+    levels = levels(train_log[[v]])
+  )
+}
+
+
+# Estimate model
+model_trans <- lm(
+  endelig_model,
+  data = train_log
+)
+
+
+# Predict on test data
+pred_trans <- predict(
+  model_trans,
+  newdata = test_log
+)
+
+
+# Remove observations with missing or non-finite predictions
+ok_trans <- is.finite(pred_trans) &
+  is.finite(test_log$ln_Real_Pris)
+
+faktisk_trans <- test_log$ln_Real_Pris[ok_trans]
+forudsagt_trans <- pred_trans[ok_trans]
+
+formula(model_trans)
+
+# Model summary
+summary(model_trans)
+
+
+# Model evaluation
+cat("Training observations:", nobs(model_trans), "\n")
+cat("Test observations:", length(faktisk_trans), "\n")
+cat("RMSE:", sqrt(mean((faktisk_trans - forudsagt_trans)^2)), "\n")
+cat("MAE:", mean(abs(faktisk_trans - forudsagt_trans)), "\n")
+
+betaer_numeriske <- coef(model_trans)
+
+betaer_numeriske <- betaer_numeriske[
+  !grepl("Afstemningsomraade", names(betaer_numeriske))
+]
+
+print(betaer_numeriske, digits = 8)
+```
+
+
+## Correlation matrix
+
+
+```{r}
+# Select numerical variables, including ln_Real_Pris
+numeric_data <- data_matrice_færdig_log %>%
+  select(where(is.numeric)) %>%
+  select(where(~ is.finite(sd(.x, na.rm = TRUE)) &&
+                 sd(.x, na.rm = TRUE) > 0))
+
+# Calculate Pearson correlation matrix
+cor_matrix <- cor(
+  numeric_data,
+  method = "pearson",
+  use = "pairwise.complete.obs"
+)
+
+# Remove variables with undefined correlations
+valid_correlations <- apply(
+  cor_matrix,
+  1,
+  function(x) all(is.finite(x))
+)
+
+cor_matrix <- cor_matrix[
+  valid_correlations,
+  valid_correlations,
+  drop = FALSE
+]
+
+# Hierarchical clustering
+hc <- hclust(
+  as.dist(1 - cor_matrix),
+  method = "complete"
+)
+
+var_order <- hc$labels[hc$order]
+
+# Convert to long format
+cor_long <- as.data.frame(cor_matrix) %>%
+  rownames_to_column("Var1") %>%
+  pivot_longer(
+    -Var1,
+    names_to = "Var2",
+    values_to = "value"
+  ) %>%
+  mutate(
+    Var1 = factor(Var1, levels = var_order),
+    Var2 = factor(Var2, levels = var_order)
+  )
+
+# Plot correlation matrix
+ggplot(cor_long, aes(Var1, Var2, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(aes(label = sprintf("%.2f", value)), size = 2) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  labs(
+    title = "Correlation matrix of numerical variables",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    axis.text.y = element_text(size = 8),
+    panel.grid = element_blank()
+  ) +
+  coord_fixed()
+```
+
+```{r}
+# Select all observations from Aalborg Municipality
+aalborg_data <- homedata_clean %>%
+  filter(KommuneNavn == "Aalborg") %>%
+  select(all_of(all.vars(endelig_model))) %>%
+  mutate(
+    across(
+      all_of(log_vars),
+      ~ log10(.x + 1)
+    )
+  ) %>%
+  drop_na() %>%
+  droplevels()
+
+# Match factor levels with training data
+factor_vars <- names(train_log)[
+  vapply(train_log, is.factor, logical(1))
+]
+
+for (v in factor_vars) {
+  aalborg_data[[v]] <- factor(
+    as.character(aalborg_data[[v]]),
+    levels = levels(train_log[[v]])
+  )
+}
+
+# Predict prices
+aalborg_pred <- predict(
+  model_trans,
+  newdata = aalborg_data
+)
+
+# Evaluate model
+ok <- is.finite(aalborg_pred) &
+  is.finite(aalborg_data$ln_Real_Pris)
+
+aalborg_actual <- aalborg_data$ln_Real_Pris[ok]
+aalborg_pred <- aalborg_pred[ok]
+
+cat("Aalborg observations:", length(aalborg_actual), "\n")
+cat("RMSE:", sqrt(mean((aalborg_actual - aalborg_pred)^2)), "\n")
+cat("MAE:", mean(abs(aalborg_actual - aalborg_pred)), "\n")
+```
+
+
